@@ -1,32 +1,34 @@
+import os
+
 import httpx
 
 
-WEBHOOK_URL = "http://127.0.0.1:8001/webhooks/payments"
+INGEST_URL = os.getenv("RELAYGRID_INGEST_URL", "http://127.0.0.1:8001/v1/events")
+API_KEY = os.getenv("RELAYGRID_API_KEY")
 
 
-def send_payment_webhook():
-
-    payload = {
-        "event": "payment.succeeded",
-        "payment_id": "pay_456",
-        "amount": 1500,
-        "currency": "INR"
+def send_payment_webhook() -> None:
+    event = {
+        "event_type": "payment.succeeded",
+        "payload": {
+            "payment_id": "pay_456",
+            "amount": 1500,
+            "currency": "INR",
+        },
     }
-
-    print("Sending payment webhook...")
+    headers = {"Idempotency-Key": "example-payment-pay_456"}
+    if API_KEY:
+        headers["X-API-Key"] = API_KEY
 
     try:
-        response = httpx.post(
-            WEBHOOK_URL,
-            json=payload,
-            timeout=10.0
-        )
+        response = httpx.post(INGEST_URL, json=event, headers=headers, timeout=10.0)
+        response.raise_for_status()
+    except httpx.HTTPError as error:
+        print(f"Event submission failed: {error}")
+        return
 
-        print(f"HTTP Status: {response.status_code}")
-        print(f"Receiver response: {response.json()}")
-
-    except httpx.RequestError as error:
-        print(f"Request failed: {error}")
+    result = response.json()
+    print(f"Event accepted: {result['id']} ({result['status']})")
 
 
 if __name__ == "__main__":
