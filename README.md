@@ -172,3 +172,23 @@ Contributions, bug reports, and suggestions are welcome. See `CONTRIBUTING.md` f
 ## License
 
 MIT License — see `LICENSE` for details.
+
+---
+
+## Project Resources
+
+| Resource | Description |
+|---|---|
+| [Roadmap](ROADMAP.md) | Development milestones and planned features |
+| [Contributing](CONTRIBUTING.md) | Guidelines for contributing |
+| [Security](SECURITY.md) | Vulnerability reporting policy |
+| [Code of Conduct](CODE_OF_CONDUCT.md) | Community standards |
+| [Changelog](CHANGELOG.md) | Project development history |
+| [Support](SUPPORT.md) | Getting help with RelayGrid |
+| [License](LICENSE) | MIT License |
+
+## Community
+
+Contributions, bug reports, feature suggestions, and discussions are welcome.
+
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a pull request.
