@@ -1,22 +1,51 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Activity, AlertCircle, ArrowDownRight, ArrowRight, ArrowUpRight, Check, CheckCircle2, ChevronDown, CircleHelp, Clock3, Code2, Copy, Download, Filter, Globe2, MoreHorizontal, Pause, Play, Plus, RefreshCw, Search, Send, Settings2, ShieldCheck, SlidersHorizontal, Timer, Webhook, X, Zap } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { Activity, AlertCircle, ArrowRight, ArrowUpRight, Check, CheckCircle2, ChevronDown, CircleHelp, Clock3, Code2, Copy, Download, Filter, Globe2, MoreHorizontal, Plus, RefreshCw, Search, Send, ShieldCheck, SlidersHorizontal, Timer, Webhook, X, Zap } from "lucide-react";
 import { Area, AreaChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { activity24h, activity7d, capabilities, demoDestinations, demoEvents, overviewMetrics } from "@/lib/mock-data";
-import type { Destination, EventStatus, RelayEvent } from "@/lib/types";
+import { listAttempts, listEvents, replayEvent } from "@/lib/api";
+import type { ApiAttempt, Destination, EventStatus, RelayEvent } from "@/lib/types";
 import { DataTable, EmptyState, MetricCard, PageHeader, Panel, PrototypeNotice, StatusBadge } from "@/components/ui";
 
-const money = (value: number) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(value);
 const timeLabel = (value: string) => new Date(value).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: "UTC" }) + " UTC";
 
 function EventTable({ events, onSelect, compact = false }: { events: RelayEvent[]; onSelect?: (event: RelayEvent) => void; compact?: boolean }) {
   return <DataTable><thead><tr><th>EVENT</th><th>EVENT ID</th><th>STATUS</th><th>ATTEMPTS</th><th>TIME</th>{!compact && <th aria-label="Actions" />}</tr></thead><tbody>{events.map((event) => <tr key={event.id} className={onSelect ? "clickable-row" : ""} onClick={() => onSelect?.(event)}><td><div className="event-cell"><span className="event-glyph"><Zap size={14} /></span><span><strong>{event.eventType}</strong><small>{event.source}</small></span></div></td><td><code className="event-id">{event.id}</code></td><td><StatusBadge status={event.status} /></td><td className="attempt-cell">{event.attempts}{event.attempts > 1 && <span> attempts</span>}</td><td className="muted-cell">{timeLabel(event.createdAt)}</td>{!compact && <td><button className="row-action" aria-label={`View ${event.id}`} onClick={(e) => { e.stopPropagation(); onSelect?.(event); }}><MoreHorizontal size={17} /></button></td>}</tr>)}{events.length === 0 && <tr><td colSpan={compact ? 5 : 6}><EmptyState title="No events match" detail="Try adjusting your search or filters." /></td></tr>}</tbody></DataTable>;
 }
 
-function EventDetail({ event, onClose }: { event: RelayEvent; onClose: () => void }) {
+function EventDetail({ event, onClose, live = false, onReplay }: { event: RelayEvent; onClose: () => void; live?: boolean; onReplay?: () => Promise<void> }) {
   const [copied, setCopied] = useState(false);
-  return <div className="modal-backdrop" role="presentation" onClick={onClose}><section className="detail-drawer" role="dialog" aria-modal="true" aria-label="Event details" onClick={(e) => e.stopPropagation()}><div className="drawer-header"><div><span className="drawer-eyebrow">EVENT INSPECTOR</span><h2>{event.eventType}</h2></div><button className="icon-button" aria-label="Close details" onClick={onClose}><X size={18} /></button></div><div className="drawer-body"><div className="detail-summary"><StatusBadge status={event.status} /><code>{event.id}</code></div><div className="detail-grid"><div><small>Created</small><strong>{timeLabel(event.createdAt)}</strong></div><div><small>Attempts</small><strong>{event.attempts}</strong></div><div><small>Source</small><strong>{event.source}</strong></div><div><small>Destination</small><strong>{event.destination}</strong></div></div>{event.lastError && <div className="error-callout"><AlertCircle size={15} /><span><strong>Latest delivery error</strong>{event.lastError}</span></div>}<div className="payload-heading"><div><h3>Payload</h3><span>application/json</span></div><button className="small-button" onClick={() => { navigator.clipboard?.writeText(JSON.stringify(event.payload, null, 2)); setCopied(true); }}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? "Copied" : "Copy JSON"}</button></div><pre className="payload-code">{JSON.stringify(event.payload, null, 2)}</pre><div className="prototype-inline"><CircleHelp size={14} /> Event inspection is showing sample data.</div></div></section></div>;
+  const [replaying, setReplaying] = useState(false);
+  const [replayError, setReplayError] = useState("");
+  const [attempts, setAttempts] = useState<ApiAttempt[]>([]);
+  const [attemptError, setAttemptError] = useState("");
+
+  useEffect(() => {
+    if (!live) return;
+    let current = true;
+    listAttempts(event.id)
+      .then((result) => { if (current) setAttempts(result); })
+      .catch((error: unknown) => { if (current) setAttemptError(error instanceof Error ? error.message : "Could not load attempts."); });
+    return () => { current = false; };
+  }, [event.id, live]);
+
+  return <div className="modal-backdrop" role="presentation" onClick={onClose}>
+    <section className="detail-drawer" role="dialog" aria-modal="true" aria-label="Event details" onClick={(e) => e.stopPropagation()}>
+      <div className="drawer-header"><div><span className="drawer-eyebrow">EVENT INSPECTOR</span><h2>{event.eventType}</h2></div><button className="icon-button" aria-label="Close details" onClick={onClose}><X size={18} /></button></div>
+      <div className="drawer-body">
+        <div className="detail-summary"><StatusBadge status={event.status} /><code>{event.id}</code>{onReplay && <button className="small-button" disabled={replaying} onClick={async () => { setReplaying(true); setReplayError(""); try { await onReplay(); } catch (error) { setReplayError(error instanceof Error ? error.message : "Could not replay event."); } finally { setReplaying(false); } }}>{replaying ? "Replaying…" : "Replay event"}</button>}</div>
+        {replayError && <div className="error-callout" role="alert"><AlertCircle size={15} /><span><strong>Replay failed</strong>{replayError}</span></div>}
+        <div className="detail-grid"><div><small>Created</small><strong>{timeLabel(event.createdAt)}</strong></div><div><small>Attempts</small><strong>{event.attempts}</strong></div><div><small>Source</small><strong>{event.source}</strong></div><div><small>Destination</small><strong>{event.destination}</strong></div></div>
+        {event.lastError && <div className="error-callout"><AlertCircle size={15} /><span><strong>Latest delivery error</strong>{event.lastError}</span></div>}
+        {live && <section className="attempt-history"><h3>Delivery attempt history</h3>{attemptError && <div className="error-callout" role="alert">{attemptError}</div>}{attempts.length === 0 && !attemptError && <p>No delivery attempts have been recorded.</p>}{attempts.map((attempt) => <article className="attempt-row" key={attempt.id}><div><strong>Attempt {attempt.attempt_number}</strong><StatusBadge status={attempt.status} /></div><small>{timeLabel(attempt.started_at)} · {attempt.response_status ? `HTTP ${attempt.response_status}` : "No response"}{attempt.duration_ms == null ? "" : ` · ${attempt.duration_ms} ms`}</small>{attempt.error && <p>{attempt.error}</p>}{attempt.next_retry_at && <small>Retry scheduled for {timeLabel(attempt.next_retry_at)}</small>}</article>)}</section>}
+        <div className="payload-heading"><div><h3>Payload</h3><span>application/json</span></div><button className="small-button" onClick={() => { navigator.clipboard?.writeText(JSON.stringify(event.payload, null, 2)); setCopied(true); }}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? "Copied" : "Copy JSON"}</button></div>
+        <pre className="payload-code">{JSON.stringify(event.payload, null, 2)}</pre>
+        {!live && <div className="prototype-inline"><CircleHelp size={14} /> Event inspection is showing sample data.</div>}
+      </div>
+    </section>
+  </div>;
 }
 
 function ActivityChart({ range }: { range: string }) {
@@ -27,7 +56,7 @@ function ActivityChart({ range }: { range: string }) {
 export function OverviewPage() {
   const [range, setRange] = useState("24 hours");
   const [selected, setSelected] = useState<RelayEvent | null>(null);
-  return <><PageHeader eyebrow="WORKSPACE OVERVIEW" title="Overview" description="Your event pipeline at a glance." action={<><button className="button button-secondary" onClick={() => window.location.assign("/analytics")}><ChartNoAxesCombinedIcon /> Analytics</button><button className="button button-primary" onClick={() => window.location.assign("/events")}><Plus size={15} /> Explore events</button></>} /><PrototypeNotice />
+  return <><PageHeader eyebrow="WORKSPACE OVERVIEW" title="Overview" description="Your event pipeline at a glance." action={<><Link className="button button-secondary" href="/analytics"><ChartNoAxesCombinedIcon /> Analytics</Link><Link className="button button-primary" href="/events"><Plus size={15} /> Explore events</Link></>} /><PrototypeNotice />
     <div className="metric-grid">{overviewMetrics.map((metric, index) => <MetricCard key={metric.label} metric={metric} icon={[<Zap key="e" />, <CheckCircle2 key="c" />, <Clock3 key="t" />, <AlertCircle key="f" />][index]} />)}</div>
     <div className="overview-grid"><Panel title="Event activity" description="Event traffic across your workspace" action={<select aria-label="Chart date range" className="select-control compact-select" value={range} onChange={(e) => setRange(e.target.value)}><option>24 hours</option><option>7 days</option></select>} className="activity-panel"><div className="chart-insight"><strong>{range === "24 hours" ? "1,284" : "6,754"}</strong><span className="positive"><ArrowUpRight size={13} /> 12.8%</span><small>events received</small></div><ActivityChart range={range} /><div className="chart-legend"><span><i className="legend-received" />Received</span><span><i className="legend-delivered" />Delivered</span><span className="legend-sample">Illustrative data</span></div></Panel>
       <Panel title="System health" description="Backend capability overview" action={<span className="health-pill"><span />Demo status</span>} className="health-panel"><div className="health-banner"><span className="health-shield"><ShieldCheck size={21} /></span><div><strong>Pipeline ready for integration</strong><small>Current backend capabilities are listed below.</small></div></div><div className="health-rows"><div><span><RadioIcon /> API receiver</span><StatusBadge status="Implemented" /></div><div><span><Activity size={14} /> Delivery worker</span><StatusBadge status="Implemented" /></div><div><span><Webhook size={14} /> Destination manager</span><StatusBadge status="Prototype" /></div><div><span><Globe2 size={14} /> Database health</span><StatusBadge status="Via API" /></div></div><div className="health-note">Status values shown here are not live checks.</div></Panel></div>
@@ -42,8 +71,42 @@ export function EventsPage() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
   const [selected, setSelected] = useState<RelayEvent | null>(null);
-  const filtered = useMemo(() => demoEvents.filter((event) => `${event.eventType} ${event.id} ${event.source}`.toLowerCase().includes(search.toLowerCase()) && (status === "all" || event.status === status)), [search, status]);
-  return <><PageHeader eyebrow="EVENT STREAM" title="Events" description="Inspect incoming events, payloads, and processing status." action={<button className="button button-primary" onClick={() => setSelected(demoEvents[0])}><Plus size={15} /> Inspect sample event</button>} /><PrototypeNotice>Event history endpoint is not available yet · showing sample records</PrototypeNotice><Panel title="All events" description={`${filtered.length} events in the sample workspace`} action={<button className="button button-secondary" onClick={() => { setSearch(""); setStatus("all"); }}><RefreshCw size={14} /> Reset</button>}><div className="table-toolbar"><label className="search-control"><Search size={15} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search event type, ID, or source" /></label><label className="filter-control"><Filter size={14} /><select aria-label="Filter event status" value={status} onChange={(e) => setStatus(e.target.value)}><option value="all">All statuses</option><option value="delivered">Delivered</option><option value="pending">Pending</option><option value="processing">Processing</option><option value="failed">Failed</option></select><ChevronDown size={13} /></label><span className="toolbar-spacer" /><span className="data-count">8 sample events</span></div><EventTable events={filtered} onSelect={setSelected} /></Panel>{selected && <EventDetail event={selected} onClose={() => setSelected(null)} />}</>;
+  const [events, setEvents] = useState<RelayEvent[]>([]);
+  const [total, setTotal] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const [reload, setReload] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const pageSize = 50;
+  useEffect(() => {
+    let current = true;
+    listEvents({ limit: pageSize, offset, status: status === "all" ? undefined : status })
+      .then((page) => {
+        if (!current) return;
+        setEvents(page.items.map((event) => ({
+        id: event.id,
+        eventType: event.event_type,
+        status: event.status,
+        attempts: event.attempts,
+        createdAt: event.created_at,
+        deliveredAt: event.delivered_at ?? undefined,
+        source: "API",
+        destination: "Single configured target",
+        payload: event.payload,
+        lastError: event.last_error ?? undefined,
+        })));
+        setTotal(page.total);
+        setError("");
+      })
+      .catch((requestError: unknown) => {
+        if (current) setError(requestError instanceof Error ? requestError.message : "Could not load events.");
+      })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [offset, reload, status]);
+  const refresh = () => { setLoading(true); setReload((value) => value + 1); };
+  const filtered = useMemo(() => events.filter((event) => `${event.eventType} ${event.id} ${event.source}`.toLowerCase().includes(search.toLowerCase())), [events, search]);
+  return <><PageHeader eyebrow="EVENT STREAM" title="Events" description="Inspect incoming events, payloads, and processing status." action={<button className="button button-primary" onClick={refresh} disabled={loading}><RefreshCw size={15} /> {loading ? "Loading" : "Refresh"}</button>} /><Panel title="All events" description={`${total} events in RelayGrid`} action={<button className="button button-secondary" onClick={() => { setSearch(""); setStatus("all"); setOffset(0); }}><RefreshCw size={14} /> Reset filters</button>}><div className="table-toolbar"><label className="search-control"><Search size={15} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search event type, ID, or source" /></label><label className="filter-control"><Filter size={14} /><select aria-label="Filter event status" value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0); }}><option value="all">All statuses</option><option value="delivered">Delivered</option><option value="pending">Pending</option><option value="processing">Processing</option><option value="retry_scheduled">Retry scheduled</option><option value="failed">Failed</option></select><ChevronDown size={13} /></label><span className="toolbar-spacer" /><button className="small-button" disabled={offset === 0 || loading} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous</button><span className="data-count">{total === 0 ? "0" : `${offset + 1}–${Math.min(offset + pageSize, total)}`} of {total}</span><button className="small-button" disabled={offset + pageSize >= total || loading} onClick={() => setOffset(offset + pageSize)}>Next</button></div>{error && <div className="error-callout" role="alert"><AlertCircle size={15} /><span><strong>Event request failed</strong>{error}</span></div>}{loading ? <div className="empty-state" role="status">Loading events…</div> : !error && <EventTable events={filtered} onSelect={setSelected} />}</Panel>{selected && <EventDetail event={selected} onClose={() => setSelected(null)} live onReplay={async () => { await replayEvent(selected.id); setSelected(null); refresh(); }} />}</>;
 }
 
 export function DeliveriesPage() {
