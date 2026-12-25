@@ -6,6 +6,17 @@ RelayGrid is an open-source webhook delivery infrastructure project designed to 
 
 It provides persistent event storage, asynchronous delivery, delivery status tracking, and a foundation for retry handling and distributed worker processing.
 
+## Live Demo
+
+**[Open RelayGrid Dashboard](https://relaygrid-frontend.vercel.app/)**
+
+The frontend prototype is publicly accessible. It currently uses sample data and simulated interactions. Backend integration for dashboard features is in progress.
+
+![RelayGrid Dashboard](frontend/public/relaygrid-dashboard.png)
+
+
+
+
 ## Why RelayGrid?
 
 Webhook delivery is not always reliable. Receiving endpoints can become unavailable, networks can fail, and requests can time out.
@@ -54,8 +65,10 @@ RelayGrid aims to address these challenges through:
 | ORM | SQLAlchemy |
 | HTTP Client | HTTPX |
 | Containerization | Docker |
-| Frontend | Planned: Next.js |
-| Styling | Planned: Tailwind CSS |
+| Frontend | Next.js, React, TypeScript |
+| Styling | Tailwind CSS, Custom CSS |
+| Charts | Recharts |
+| Deployment | Vercel |
 
 ## Current Features
 
@@ -154,7 +167,8 @@ python -m app.worker.main
 - [ ] Delivery history and event replay.
 - [ ] Automated test suite.
 - [ ] GitHub Actions CI.
-- [ ] Next.js monitoring dashboard.
+- [x] Next.js monitoring dashboard prototype.
+- [ ] Integrate dashboard with backend APIs.
 - [ ] Metrics and distributed tracing.
 
 ## Delivery Semantics
