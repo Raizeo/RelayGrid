@@ -16,12 +16,12 @@ evolution of the project.
 
 ## Phase 2 — Reliability
 
-- [ ] Worker crash recovery and processing leases
-- [ ] Configurable retry policies
-- [ ] Dead-letter handling
-- [ ] Event replay
-- [ ] Idempotency and duplicate event prevention
-- [ ] Delivery timeout and failure handling
+- [x] Worker crash recovery and processing leases
+- [x] Configurable retry policies
+- [x] Dead-letter handling
+- [x] Event replay
+- [x] Idempotency and duplicate event prevention
+- [x] Delivery timeout and failure handling
 - [ ] Integration and concurrency tests
 
 ## Phase 3 — Multi-Tenant Infrastructure
@@ -36,8 +36,8 @@ evolution of the project.
 ## Phase 4 — Observability
 
 - [ ] Delivery metrics
-- [ ] Structured logging
-- [ ] Health and readiness checks
+- [x] Structured logging
+- [x] Health and readiness checks
 - [ ] OpenTelemetry integration
 - [ ] Prometheus metrics
 - [ ] Distributed tracing
@@ -48,7 +48,7 @@ evolution of the project.
 - [ ] Event explorer
 - [ ] Delivery attempt inspection
 - [ ] Destination management interface
-- [ ] API documentation
+- [x] API documentation
 - [ ] SDK and integration examples
 
 ## Phase 6 — Release Readiness

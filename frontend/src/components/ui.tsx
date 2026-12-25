@@ -16,8 +16,8 @@ export function MetricCard({ metric, icon }: { metric: MetricValue; icon: ReactN
 }
 
 export function StatusBadge({ status }: { status: string }) {
-  const key = status.toLowerCase().replaceAll(" ", "-");
-  return <span className={`status-badge ${key}`}><span className="status-dot" />{status}</span>;
+  const key = status.toLowerCase().replaceAll(" ", "-").replaceAll("_", "-");
+  return <span className={`status-badge ${key}`}><span className="status-dot" />{status.replaceAll("_", " ")}</span>;
 }
 
 export function PrototypeNotice({ children = "Sample workspace data · actions are simulated" }: { children?: ReactNode }) {

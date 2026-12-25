@@ -28,7 +28,7 @@ RelayGrid aims to address these challenges through:
 - Delivery status tracking.
 - Retry scheduling.
 - Concurrent event processing.
-- Event inspection and replay capabilities (planned).
+- Event listing, delivery attempt history, inspection, and replay.
 
 ## Architecture
 
@@ -105,6 +105,27 @@ Example request:
 
 Returns API and database connectivity status.
 
+### Event inspection and replay
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/ready` | Check that the database and event schema are available |
+| `GET` | `/v1/events?limit=50&offset=0` | List newest events; supports `status` and `event_type` filters |
+| `GET` | `/v1/events/{event_id}` | Inspect an event and its payload |
+| `GET` | `/v1/events/{event_id}/attempts` | Inspect delivery attempt history |
+| `POST` | `/v1/events/{event_id}/replay` | Create a new event using the original type and payload |
+
+`POST /v1/events` accepts the optional `Idempotency-Key` header. Repeating a
+key returns the original event. Requests return `202 Accepted` when persisted
+and `200 OK` for a duplicate key. Responses include an `X-Request-ID` header.
+
+When `RELAYGRID_API_KEY` is set, `/v1` endpoints require the matching
+`X-API-Key` header. This is single-key protection; tenant isolation and a
+production identity system are not implemented. Configure browser origins with
+`RELAYGRID_CORS_ORIGINS` as a comma-separated list.
+Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
+(default 1 MiB).
+
 ## Getting Started
 
 ### Prerequisites
@@ -126,7 +147,10 @@ cd RelayGrid
 cp .env.example .env
 ```
 
-Update the database credentials in `.env`.
+Set a local PostgreSQL password in `.env`. Local processes use `DATABASE_URL`;
+Compose builds its internal connection from the database settings and
+`POSTGRES_PASSWORD`. `DELIVERY_URL` selects the worker's single delivery
+target. Destination registration and fan-out are not implemented yet.
 
 ### Install dependencies
 
@@ -141,6 +165,19 @@ pip install -r requirements.txt
 ```bash
 docker compose up -d postgres
 ```
+
+To run the API, worker, and PostgreSQL together in containers, use
+`docker compose up --build -d` instead. The API listens on `127.0.0.1:8001`.
+
+Compose applies the idempotent additive migration before starting the API. For
+local processes, apply it before starting the API or worker:
+
+```bash
+python -m app.db.migrate
+```
+
+The migration adds event correlation and idempotency fields plus delivery
+attempt history. It does not drop or rewrite event payloads.
 
 ### Start the API
 
@@ -178,6 +215,16 @@ RelayGrid is being designed around **at-least-once delivery**.
 Webhook consumers should implement idempotent processing because retries can result in duplicate requests.
 
 Exactly-once HTTP delivery is not guaranteed.
+
+Worker claims use PostgreSQL row locks and a processing lease. Retryable network
+failures and HTTP `408`, `425`, `429`, and `5xx` responses use exponential
+backoff with jitter. Other non-`2xx` responses are treated as permanent
+failures. A worker crash after the receiver accepted an HTTP request but before
+RelayGrid committed the result can cause a duplicate attempt.
+
+The worker supports bounded concurrent deliveries through
+`WORKER_CONCURRENCY` (default `4`). Each claimed row is locked and committed
+before any outbound network request begins.
 
 ## Contributing
 
