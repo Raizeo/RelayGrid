@@ -1,0 +1,26 @@
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: relaygrid-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: relaygrid
+      POSTGRES_USER: relaygrid
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+    ports:
+      - "127.0.0.1:5433:5432"
+
+    volumes:
+      - relaygrid_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relaygrid -d relaygrid"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  relaygrid_data:
