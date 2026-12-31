@@ -417,7 +417,11 @@ def send_and_record(
     stop_renewal = threading.Event()
 
     def _renew_loop() -> None:
-        while not stop_renewal.wait(LEASE_RENEWAL_INTERVAL):
+        while not stop_renewal.is_set() and not stopping.is_set():
+            if stop_renewal.wait(LEASE_RENEWAL_INTERVAL):
+                break
+            if stopping.is_set():
+                break
             try:
                 renew_lease(event_id, attempt_id)
             except Exception:
