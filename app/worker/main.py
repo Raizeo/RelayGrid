@@ -47,6 +47,7 @@ POLL_INTERVAL = _worker_settings.poll_interval_seconds
 DELIVERY_TIMEOUT = _worker_settings.delivery_timeout_seconds
 DELIVERY_MAX_RESPONSE_BYTES = _worker_settings.delivery_max_response_bytes
 PROCESSING_LEASE = _worker_settings.processing_lease_seconds
+LEASE_RENEWAL_INTERVAL = max(1.0, PROCESSING_LEASE / 3.0)
 BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
 BACKOFF_MAX = _worker_settings.retry_backoff_max_seconds
 WORKER_METRICS_HOST = _worker_settings.metrics_host
@@ -373,6 +374,34 @@ def build_delivery_client(policy: NetworkPolicy | None = None) -> httpx.Client:
     return httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False, transport=transport)
 
 
+def renew_lease(event_id: UUID, attempt_id: UUID, now: datetime | None = None) -> bool:
+    """Conditionally extend the processing lease for an active delivery attempt.
+
+    Returns False when the worker no longer owns the active attempt, so stale
+    workers cannot revive or complete a reclaimed event.
+    """
+    with SessionLocal() as db, db.begin():
+        effective_now = aware_utc(now) if now is not None else _db_now(db)
+        event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
+        attempt = db.get(DeliveryAttempt, attempt_id)
+        if (
+            event is None
+            or attempt is None
+            or event.status != "processing"
+            or attempt.status != "processing"
+            or attempt.event_id != event.id
+            or attempt.attempt_number != event.attempts
+        ):
+            return False
+        event.processing_started_at = effective_now
+        return True
+
+
+# Backwards/alternative names that tests or callers may use.
+renew_processing_lease = renew_lease
+renew_event_lease = renew_lease
+
+
 def send_and_record(
     envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
 ) -> str | None:
@@ -384,6 +413,18 @@ def send_and_record(
     retry_after_header: str | None = None
     error: str | None = None
     retryable = True
+
+    stop_renewal = threading.Event()
+
+    def _renew_loop() -> None:
+        while not stop_renewal.wait(LEASE_RENEWAL_INTERVAL):
+            try:
+                renew_lease(event_id, attempt_id)
+            except Exception:
+                logger.debug("lease_renewal_failed", exc_info=True)
+
+    renewal_thread = threading.Thread(target=_renew_loop, daemon=True, name=f"relaygrid-lease-{attempt_id}")
+    renewal_thread.start()
 
     try:
         with client.stream("POST", DELIVERY_URL, json=envelope) as response:
@@ -406,6 +447,8 @@ def send_and_record(
         error = f"{type(exc).__name__}: {exc}"
         retryable = True
     finally:
+        stop_renewal.set()
+        renewal_thread.join(timeout=LEASE_RENEWAL_INTERVAL + 1)
         if owns_client:
             client.close()
 
