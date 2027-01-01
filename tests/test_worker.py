@@ -530,3 +530,171 @@ def test_retry_after_shorter_than_backoff_keeps_backoff_and_ignores_terminal(dat
         bad_event = db.get(Event, bad_event_id)
         assert bad_event.status == "failed"
         assert bad_event.next_attempt_at is None
+
+
+def test_lease_renewal_extends_active_lease_without_new_attempt(database):
+    event_id = make_event(database, status="processing", attempts=1,
+                          processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=50))
+    with database() as db:
+        attempt = DeliveryAttempt(event_id=event_id, attempt_number=1, status="processing")
+        db.add(attempt)
+        db.commit()
+        attempt_id = attempt.id
+
+    with database() as db:
+        before = db.get(Event, event_id).processing_started_at
+
+    assert worker.renew_lease(event_id, attempt_id) is True
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.get(DeliveryAttempt, attempt_id)
+        assert event.processing_started_at > before
+        assert event.attempts == 1
+        assert attempt.status == "processing"
+
+
+def test_lease_renewal_succeeds_near_expiry(database):
+    # Lease is almost expired, but the worker still owns the active attempt.
+    event_id = make_event(database, status="processing", attempts=1,
+                          processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=1000))
+    with database() as db:
+        attempt = DeliveryAttempt(event_id=event_id, attempt_number=1, status="processing")
+        db.add(attempt)
+        db.commit()
+        attempt_id = attempt.id
+
+    assert worker.renew_lease(event_id, attempt_id) is True
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        assert worker.aware_utc(event.processing_started_at) > datetime.now(timezone.utc) - timedelta(seconds=5)
+
+
+def test_stale_worker_cannot_renew_or_complete_reclaimed_event(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 1)
+    event_id = make_event(database, status="processing", attempts=1,
+                          processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10))
+    with database() as db:
+        stale_attempt = DeliveryAttempt(event_id=event_id, attempt_number=1, status="processing")
+        db.add(stale_attempt)
+        db.commit()
+        stale_attempt_id = stale_attempt.id
+
+    # Another worker reclaims the expired lease.
+    claimed = worker.claim_events()
+    assert len(claimed) == 1
+    reclaimed_event_id, reclaimed_attempt_id = claimed[0]
+    assert reclaimed_event_id == event_id
+
+    # Stale worker can no longer renew.
+    assert worker.renew_lease(event_id, stale_attempt_id) is False
+
+    # Stale worker cannot complete the event using stale ownership.
+    transport = httpx.MockTransport(lambda request: httpx.Response(204))
+    with httpx.Client(transport=transport) as client:
+        result = worker.send_and_record({"id": str(event_id)}, event_id, stale_attempt_id, client)
+    assert result is None
+
+    with database() as db:
+        stale = db.get(DeliveryAttempt, stale_attempt_id)
+        event = db.get(Event, event_id)
+        assert stale.status == "interrupted"
+        assert event.status == "processing"
+        assert event.attempts == 2
+
+
+def test_lease_renewal_stops_after_successful_delivery(database, monkeypatch):
+    import time
+
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "LEASE_RENEWAL_INTERVAL", 0.05)
+
+    calls = {"count": 0}
+    original = worker.renew_lease
+
+    def counting(event_id, attempt_id, now=None):
+        calls["count"] += 1
+        return original(event_id, attempt_id, now)
+
+    monkeypatch.setattr(worker, "renew_lease", counting)
+
+    make_event(database)
+    claimed = worker.claim_events()
+    assert len(claimed) == 1
+
+    def handler(request):
+        time.sleep(0.3)
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    time.sleep(0.2)
+    after_delivery = calls["count"]
+    assert after_delivery >= 1
+
+    time.sleep(0.2)
+    assert calls["count"] == after_delivery
+
+
+def test_lease_renewal_stops_after_failed_delivery(database, monkeypatch):
+    import time
+
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "LEASE_RENEWAL_INTERVAL", 0.05)
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 1)
+
+    calls = {"count": 0}
+    original = worker.renew_lease
+
+    def counting(event_id, attempt_id, now=None):
+        calls["count"] += 1
+        return original(event_id, attempt_id, now)
+
+    monkeypatch.setattr(worker, "renew_lease", counting)
+
+    make_event(database)
+    claimed = worker.claim_events()
+    assert len(claimed) == 1
+
+    def handler(request):
+        time.sleep(0.3)
+        return httpx.Response(503)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    time.sleep(0.2)
+    after_delivery = calls["count"]
+    assert after_delivery >= 1
+
+    time.sleep(0.2)
+    assert calls["count"] == after_delivery
+
+
+def test_lease_renewal_failure_does_not_break_delivery(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "LEASE_RENEWAL_INTERVAL", 0.01)
+
+    def boom(event_id, attempt_id, now=None):
+        raise RuntimeError("renewal boom")
+
+    monkeypatch.setattr(worker, "renew_lease", boom)
+
+    event_id = make_event(database)
+    claimed = worker.claim_events()
+    assert len(claimed) == 1
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(204))
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
+        assert event.status == "delivered"
+        assert attempt.status == "delivered"
