@@ -7,6 +7,8 @@ The project is currently under active development.
 ## [Unreleased]
 
 ### Added
+- Indexes on `events.created_at` and `delivery_attempts.started_at` (migration
+  `0005_analytics_time_indexes.sql`).
 - Initial FastAPI webhook ingestion endpoint.
 - PostgreSQL-backed event persistence.
 - SQLAlchemy database integration.
@@ -15,3 +17,8 @@ The project is currently under active development.
 - Docker Compose PostgreSQL environment.
 - PostgreSQL tests for the migration, concurrent claims, and idempotency keys.
 - OpenTelemetry traces from the request to every delivery attempt, off by default.
+
+### Changed
+- `GET /v1/analytics/summary` aggregates in SQL and no longer loads event or
+  attempt rows into memory. `p95_latency_ms` is now interpolated
+  (`percentile_cont`) instead of being the nearest observed duration.

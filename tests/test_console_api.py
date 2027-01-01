@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import event as sqlalchemy_event
+from sqlalchemy import text
 
 from app.db.models import DeliveryAttempt, Event
 from app.receiver import console_api
@@ -274,3 +276,48 @@ def test_analytics_attempt_rates_and_latency(client, database, frozen_now):
     # Between 1999 and 2000: rank 0.95 * 5 = 4.75.
     assert data["p95_latency_ms"] == 1999.8
     assert [b["count"] for b in data["latency_distribution"]] == [1, 2, 2, 1]
+
+
+def test_analytics_never_selects_payload(client, database, frozen_now):
+    with database() as db:
+        db.add(make_event(status="failed"))
+        db.commit()
+        engine = db.get_bind()
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lower())
+
+    sqlalchemy_event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert len(summary(client)["recent_failures"]) == 1
+    finally:
+        sqlalchemy_event.remove(engine, "before_cursor_execute", record)
+
+    assert statements
+    assert not any("payload" in statement for statement in statements)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+@pytest.mark.parametrize("zone", ["Asia/Kolkata", "America/St_Johns"])
+@pytest.mark.parametrize("range_key", ["24h", "7d", "30d"])
+def test_analytics_buckets_ignore_session_time_zone(
+    client, database, frozen_now, zone, range_key
+):
+    def set_zone(dbapi_connection, record, proxy):
+        with dbapi_connection.cursor() as cursor:
+            cursor.execute(f"SET TIME ZONE '{zone}'")
+
+    sqlalchemy_event.listen(database.kw["bind"], "checkout", set_zone)
+    with database() as db:
+        assert db.scalar(text("SHOW TIME ZONE")) == zone
+        db.add(make_event(created_at=NOW.replace(hour=0, minute=0)))
+        db.commit()
+
+    received = [point["received"] for point in summary(client, range_key)["series"]]
+
+    # 00:00 UTC is ten hours before NOW, and the start of today.
+    expected = -11 if range_key == "24h" else -1
+    assert received[expected] == 1
+    assert sum(received) == 1
