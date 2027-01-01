@@ -34,6 +34,17 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _bucket_start(column, range_key: RangeKey, dialect: str):
+    """SQL expression for the start of the UTC hour or day that holds `column`."""
+    if dialect == "postgresql":
+        # timezone('UTC', ...) keeps the session time zone out of date_trunc.
+        unit = "hour" if range_key == "24h" else "day"
+        return func.date_trunc(unit, func.timezone("UTC", column))
+    # SQLite (tests) stores these timestamps as UTC without an offset.
+    pattern = "%Y-%m-%d %H:00:00" if range_key == "24h" else "%Y-%m-%d 00:00:00"
+    return func.strftime(pattern, column)
+
+
 def sanitize_target_origin(url: str) -> str:
     """Return scheme://host[:port] with userinfo, path, query, and fragment stripped."""
     try:
@@ -286,39 +297,29 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             window_start = window_end - step * bucket_count
             fmt = "%b %d"
 
-        events = db.scalars(
-            select(Event).where(Event.created_at >= window_start, Event.created_at < window_end)
-        ).all()
         attempts = db.scalars(
             select(DeliveryAttempt).where(
                 DeliveryAttempt.started_at >= window_start, DeliveryAttempt.started_at < window_end
             )
         ).all()
 
+        dialect = db.get_bind().dialect.name
+        in_window = (Event.created_at >= window_start, Event.created_at < window_end)
+
         status_counts: Counter[str] = Counter()
-        type_totals: Counter[str] = Counter()
-        type_delivered: Counter[str] = Counter()
-        type_failed: Counter[str] = Counter()
-        buckets: dict[int, dict[str, int]] = defaultdict(lambda: {"received": 0, "delivered": 0, "failed": 0})
-        recent_failures_source: list[Event] = []
-
-        for event in events:
-            status_counts[event.status] += 1
-            type_totals[event.event_type] += 1
-            if event.status == "delivered":
-                type_delivered[event.event_type] += 1
-            elif event.status == "failed":
-                type_failed[event.event_type] += 1
-                recent_failures_source.append(event)
-
-            created = _aware_utc(event.created_at)
-            index = int((created - window_start).total_seconds() // step.total_seconds())
-            if 0 <= index < bucket_count:
-                buckets[index]["received"] += 1
-                if event.status == "delivered":
-                    buckets[index]["delivered"] += 1
-                elif event.status == "failed":
-                    buckets[index]["failed"] += 1
+        buckets: dict[int, Counter[str]] = defaultdict(Counter)
+        bucket = _bucket_start(Event.created_at, range_key, dialect).label("bucket")
+        for started, status, count in db.execute(
+            select(bucket, Event.status, func.count())
+            .where(*in_window)
+            .group_by(bucket, Event.status)
+        ):
+            if isinstance(started, str):
+                started = datetime.fromisoformat(started)
+            index = (_aware_utc(started) - window_start) // step
+            status_counts[status] += count
+            buckets[index]["received"] += count
+            buckets[index][status] += count
 
         attempt_counts: Counter[str] = Counter()
         durations: list[int] = []
@@ -374,28 +375,44 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             for label, count in zip(bucket_labels, latency_buckets, strict=True)
         ]
 
-        total_received = len(events)
+        total_received = status_counts.total()
+        type_count = func.count().label("total")
         top_event_types = [
             EventTypeBreakdown(
-                event_type=event_type,
-                count=count,
-                delivered=type_delivered[event_type],
-                failed=type_failed[event_type],
-                share=round((count / total_received) * 100, 1) if total_received > 0 else 0.0,
+                event_type=row.event_type,
+                count=row.total,
+                delivered=row.delivered,
+                failed=row.failed,
+                share=round((row.total / total_received) * 100, 1),
             )
-            for event_type, count in type_totals.most_common(8)
+            for row in db.execute(
+                select(
+                    Event.event_type,
+                    type_count,
+                    func.count().filter(Event.status == "delivered").label("delivered"),
+                    func.count().filter(Event.status == "failed").label("failed"),
+                )
+                .where(*in_window)
+                .group_by(Event.event_type)
+                .order_by(type_count.desc(), Event.event_type)
+                .limit(8)
+            )
         ]
 
-        recent_failures_source.sort(key=lambda item: _aware_utc(item.created_at), reverse=True)
         recent_failures = [
-            RecentFailureItem(
-                id=item.id,
-                event_type=item.event_type,
-                attempts=item.attempts,
-                last_error=item.last_error,
-                created_at=item.created_at,
+            RecentFailureItem(**row._mapping)
+            for row in db.execute(
+                select(
+                    Event.id,
+                    Event.event_type,
+                    Event.attempts,
+                    Event.last_error,
+                    Event.created_at,
+                )
+                .where(*in_window, Event.status == "failed")
+                .order_by(Event.created_at.desc())
+                .limit(5)
             )
-            for item in recent_failures_source[:5]
         ]
 
         return AnalyticsSummary(
