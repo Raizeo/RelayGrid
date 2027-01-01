@@ -47,3 +47,21 @@ Send an event, then open Jaeger at `http://127.0.0.1:16686` and inspect the trac
 5. Outbound HTTP `POST`
 
 Only allowlisted attributes from `app/telemetry.py::EXPORTED_ATTRIBUTES` leave the process.
+
+## Delivery latency and queue lag
+
+- **End-to-end p95:** `histogram_quantile(0.95, sum(rate(relaygrid_event_end_to_end_latency_seconds_bucket[5m])) by (le))`
+- **Queue lag p95:** `histogram_quantile(0.95, sum(rate(relaygrid_delivery_queue_lag_seconds_bucket[5m])) by (le, claim_type))`
+
+High queue lag points to a backed-up worker. Low lag with a high `relaygrid_delivery_duration_seconds` points to a slow destination.
+
+## Log correlation
+
+Worker `delivery_finished` lines carry `request_id` (the event's stored `X-Request-ID`). API and worker lines carry `trace_id` and `span_id` only while tracing is active.
+
+Example (illustrative values):
+
+```json
+{"message": "event_accepted", "logger": "relaygrid.api", "event_id": "7d0c...", "request_id": "order-42", "trace_id": "0af7651916cd43dd8448eb211c80319c", "span_id": "b7ad6b7169203331"}
+{"message": "delivery_finished", "logger": "relaygrid.worker", "event_id": "7d0c...", "request_id": "order-42", "trace_id": "0af7651916cd43dd8448eb211c80319c", "span_id": "00f067aa0ba902b7"}
+```
