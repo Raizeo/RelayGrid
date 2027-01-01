@@ -26,6 +26,8 @@ from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
+    DELIVERY_QUEUE_LAG_SECONDS,
+    EVENT_END_TO_END_LATENCY_SECONDS,
     EVENTS_EXHAUSTED_TOTAL,
     EXPIRED_LEASES_COUNT,
     QUEUE_EVENTS,
@@ -73,6 +75,7 @@ class JsonFormatter(logging.Formatter):
         for key in (
             "event_id",
             "attempt_id",
+            "request_id",
             "response_status",
             "duration_ms",
             "error",
@@ -86,6 +89,9 @@ class JsonFormatter(logging.Formatter):
         ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
+        trace_id, span_id = telemetry.current_ids()
+        if trace_id:
+            data["trace_id"], data["span_id"] = trace_id, span_id
         if record.exc_info:
             data["exception"] = self.formatException(record.exc_info)
         return json.dumps(data, default=str)
@@ -210,6 +216,7 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     exhausted_count = 0
     fresh_claimed = 0
     reclaimed_claimed = 0
+    queue_lags: list[tuple[str, float]] = []
     started = time.time_ns()
     # The queries belong to no event yet, and most of the time they find none.
     with suppress_instrumentation(), SessionLocal() as db, db.begin():
@@ -256,6 +263,19 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                 exhausted_count += 1
                 continue
 
+            # Read these before the claim overwrites them.
+            if is_reclaimed:
+                claim_type = "reclaimed"
+                # Due when the old lease expired. next_attempt_at is stale here.
+                due_at = aware_utc(event.processing_started_at) + timedelta(seconds=PROCESSING_LEASE)
+            elif event.status == "retry_scheduled":
+                claim_type = "retry"
+                due_at = aware_utc(event.next_attempt_at or event.created_at)
+            else:
+                claim_type = "fresh"
+                due_at = aware_utc(event.next_attempt_at or event.created_at)
+            queue_lags.append((claim_type, max(0.0, (effective_now - due_at).total_seconds())))
+
             event.attempts += 1
             event.status = "processing"
             if is_reclaimed:
@@ -272,6 +292,8 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
             traces.append((event.traceparent, trace_attributes(event)))
 
     if metrics_enabled():
+        for claim_type, lag in queue_lags:
+            DELIVERY_QUEUE_LAG_SECONDS.labels(claim_type=claim_type).observe(lag)
         if interrupted_count:
             DELIVERY_ATTEMPTS_TOTAL.labels(outcome="interrupted").inc(interrupted_count)
         if exhausted_count:
@@ -442,12 +464,15 @@ def send_and_record(
     elapsed_seconds = max(0.0, time.monotonic() - started)
     duration_ms = max(0, int(elapsed_seconds * 1000))
     outcome: str | None = None
+    request_id: str | None = None
+    end_to_end_seconds: float | None = None
     with SessionLocal() as db, db.begin():
         now = _db_now(db)
         event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
         attempt = db.get(DeliveryAttempt, attempt_id)
         if event is None or attempt is None or attempt.status != "processing":
             return None
+        request_id = event.request_id
         attempt.completed_at = now
         attempt.response_status = response_status
         attempt.error = error
@@ -463,6 +488,7 @@ def send_and_record(
             event.error_code = None
             event.delivered_at = now
             event.next_attempt_at = None
+            end_to_end_seconds = max(0.0, (now - aware_utc(event.created_at)).total_seconds())
         elif retryable and event.attempts < MAX_ATTEMPTS:
             outcome = "retry_scheduled"
             delay = retry_delay(event.attempts)
@@ -490,10 +516,12 @@ def send_and_record(
     if outcome is not None and metrics_enabled():
         DELIVERY_ATTEMPTS_TOTAL.labels(outcome=outcome).inc()
         DELIVERY_DURATION_SECONDS.labels(outcome=outcome).observe(elapsed_seconds)
+        if end_to_end_seconds is not None:
+            EVENT_END_TO_END_LATENCY_SECONDS.observe(end_to_end_seconds)
 
     logger.info(
         "delivery_finished",
-        extra={"event_id": str(event_id), "attempt_id": str(attempt_id), "response_status": response_status, "duration_ms": duration_ms, "error": error},
+        extra={"event_id": str(event_id), "attempt_id": str(attempt_id), "request_id": request_id, "response_status": response_status, "duration_ms": duration_ms, "error": error},
     )
     return outcome
 

@@ -883,6 +883,8 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | `relaygrid_delivery_attempts_total` | Counter | attempts | `outcome` (`delivered`, `retry_scheduled`, `failed`, `interrupted`) | Delivery attempts by outcome |
 | `relaygrid_events_exhausted_total` | Counter | events | — | Events marked `failed` after exhausting delivery attempts during lease recovery |
 | `relaygrid_delivery_duration_seconds` | Histogram | seconds | `outcome` (`delivered`, `retry_scheduled`, `failed`) | Outbound webhook delivery latency |
+| `relaygrid_event_end_to_end_latency_seconds` | Histogram | seconds | — | Event creation to successful delivery (`delivered_at - created_at`, never below 0). Buckets: 0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900, 3600, 14400 |
+| `relaygrid_delivery_queue_lag_seconds` | Histogram | seconds | `claim_type` (`fresh`, `retry`, `reclaimed`) | Time from due to claimed. Due means creation (`fresh`), `next_attempt_at` (`retry`) or lease expiry (`reclaimed`). Buckets: 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900 |
 | `relaygrid_worker_delivery_errors_total` | Counter | errors | — | Unexpected exceptions raised by worker delivery tasks |
 | `relaygrid_queue_events` | Gauge | events | `status` (`pending`, `retry_scheduled`, `processing`, `failed`) | Current queue depth by event state |
 | `relaygrid_queue_oldest_due_age_seconds` | Gauge | seconds | `status` (`pending`, `retry_scheduled`, `processing`, `failed`) | Age of the oldest due pending or scheduled retry event per status; zero when none is due |

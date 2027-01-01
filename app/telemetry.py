@@ -137,6 +137,17 @@ def traceparent() -> str | None:
     return carrier.get("traceparent")
 
 
+def current_ids() -> tuple[str | None, str | None]:
+    """The active trace_id and span_id as lowercase hex, for log correlation."""
+    # A stored traceparent gives a valid context even when this process does not trace.
+    if not enabled():
+        return None, None
+    context = trace.get_current_span().get_span_context()
+    if not context.is_valid:
+        return None, None
+    return format(context.trace_id, "032x"), format(context.span_id, "016x")
+
+
 def parent(header: str | None) -> Context:
     """The context to continue a stored trace. Without one a new trace starts."""
     return trace_context.extract({"traceparent": header} if header else {}, Context())

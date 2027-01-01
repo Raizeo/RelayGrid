@@ -54,6 +54,23 @@ DELIVERY_DURATION_SECONDS = Histogram(
     buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
 )
 
+# Seconds from ingestion to successful delivery, retries included.
+EVENT_END_TO_END_LATENCY_SECONDS = Histogram(
+    "relaygrid_event_end_to_end_latency_seconds",
+    "Time from event creation to successful delivery.",
+    buckets=(0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900, 3600, 14400),
+)
+
+# Seconds an attempt waited between becoming due and being claimed.
+DELIVERY_QUEUE_LAG_SECONDS = Histogram(
+    "relaygrid_delivery_queue_lag_seconds",
+    "Delay between an attempt becoming due and a worker claiming it.",
+    labelnames=("claim_type",),
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900),
+)
+for _claim_type in ("fresh", "retry", "reclaimed"):
+    DELIVERY_QUEUE_LAG_SECONDS.labels(claim_type=_claim_type)
+
 EVENTS_EXHAUSTED_TOTAL = Counter(
     "relaygrid_events_exhausted_total",
     "Total number of events marked failed after exhausting delivery attempts during lease recovery.",

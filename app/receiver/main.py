@@ -59,6 +59,9 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
             **getattr(record, "fields", {}),
         }
+        trace_id, span_id = telemetry.current_ids()
+        if trace_id:
+            data["trace_id"], data["span_id"] = trace_id, span_id
         if record.exc_info:
             data["exception"] = self.formatException(record.exc_info)
         return json.dumps(
