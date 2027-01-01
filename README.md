@@ -567,6 +567,29 @@ pytest
 
 The default test suite runs with SQLite. Tests marked `postgres` are skipped unless `TEST_DATABASE_URL` is set; see [CONTRIBUTING.md](CONTRIBUTING.md#tests) for PostgreSQL-backed checks.
 
+To check that the production Compose stack starts, delivers and survives a
+restart, run the smoke test. It needs Docker with Compose 2.24.4 or newer,
+`curl` and `python3`:
+
+```bash
+scripts/compose_smoke.sh
+```
+
+It runs under its own Compose project with throwaway secrets, so it does not
+touch a running local stack. It starts PostgreSQL, the API (which applies the
+migrations first), the worker and a local test destination from an empty
+volume, then:
+
+1. checks that every migration is applied and the API is ready;
+2. sends one event and waits until the destination receives it and the
+   attempt is recorded;
+3. stops and restarts the stack on the same volume, and checks that the event
+   and its attempts are unchanged.
+
+The project and its volume are removed afterwards, whether it passes or fails.
+On failure it prints each service's logs with the secrets masked. CI runs it in
+the `Compose smoke test` job of the Docker workflow.
+
 For frontend checks, from `frontend/`:
 
 ```bash

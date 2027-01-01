@@ -1,0 +1,42 @@
+# Overrides compose.yaml for scripts/compose_smoke.sh. Use only through that
+# script: it sets a unique project name, throwaway secrets, and cleans up.
+#
+# Needs Docker Compose 2.24.4 or newer for !reset and !override. Relative
+# paths resolve from the repository root, where compose.yaml lives.
+services:
+  postgres:
+    # A fixed container name and host port would clash with a local stack.
+    container_name: !reset null
+    ports: !reset []
+
+  api:
+    # Random free host port, read with `docker compose port api 8000`.
+    ports: !override
+      - "127.0.0.1::8000"
+    environment:
+      RELAYGRID_AUTH_DISABLED: "false"
+      ENABLE_TEST_WEBHOOK: "false"
+
+  worker:
+    ports: !reset []
+    environment:
+      DELIVERY_URL: http://smoke-sink:8080/hook
+      DELIVERY_ALLOWED_HOSTS: smoke-sink:8080
+      WORKER_POLL_INTERVAL: "1"
+    depends_on:
+      smoke-sink:
+        condition: service_started
+
+  # Records what the worker delivers. Built from the same image, so the test
+  # needs no other images.
+  smoke-sink:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "/smoke/sink.py"]
+    volumes:
+      - ./scripts/compose_smoke/sink.py:/smoke/sink.py:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
