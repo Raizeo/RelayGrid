@@ -167,6 +167,14 @@ def test_metrics_api_key_access_mode(client, monkeypatch):
     assert "# HELP relaygrid_events_ingested_total" in allowed.text
     assert client.get("/health").status_code == 200
 
+    # Comparison parity with require_api_key: the configured value is compared
+    # verbatim (strip() only decides blankness), so a padded configured key
+    # does not suddenly match the unpadded scrape credential here only.
+    monkeypatch.setenv("RELAYGRID_API_KEY", " metrics-access-secret ")
+    padded = client.get("/metrics", headers={"X-API-Key": "metrics-access-secret"})
+    assert padded.status_code == 404
+    assert "relaygrid_" not in padded.text
+
 
 def test_ingestion_and_replay_metrics_track_outcomes_without_high_cardinality(client, monkeypatch):
     before_accepted = sample_value("relaygrid_events_ingested_total", {"outcome": "accepted"})

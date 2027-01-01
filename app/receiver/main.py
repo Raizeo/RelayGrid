@@ -459,9 +459,9 @@ def metrics_endpoint(x_api_key: str | None = Header(default=None)):
     if mode == "disabled":
         raise HTTPException(status_code=404, detail="Not Found")
     if mode == "api_key":
-        expected = (os.getenv("RELAYGRID_API_KEY") or "").strip()
+        expected = os.getenv("RELAYGRID_API_KEY") or ""
         if (
-            not expected
+            not expected.strip()
             or x_api_key is None
             or not hmac.compare_digest(x_api_key.encode("utf-8"), expected.encode("utf-8"))
         ):

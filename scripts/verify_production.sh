@@ -12,7 +12,8 @@ set -euo pipefail
 # METRICS_ACCESS is the operator's intended /metrics exposure policy
 # (public | api_key | disabled, default public). The checks below assert the
 # deployment matches it, so accidental public exposure fails loudly while
-# intentional public exposure is reported as such.
+# intentional public exposure is reported as such. Set METRICS_ENABLED=false
+# when the deployment disables metrics entirely (all /metrics checks then expect 404).
 
 API_URL="${API_URL:-}"
 FRONTEND_ORIGIN="${FRONTEND_ORIGIN:-https://relaygrid-frontend.vercel.app}"
@@ -43,25 +44,46 @@ check_status() {
 check_status "GET /health" "200" "${API_URL}/health"
 check_status "GET /ready" "200" "${API_URL}/ready"
 
-METRICS_ACCESS="${METRICS_ACCESS:-public}"
-case "${METRICS_ACCESS}" in
-  public)
-    check_status "GET /metrics (intentionally public, METRICS_ACCESS=${METRICS_ACCESS})" "200" "${API_URL}/metrics"
+check_metrics_denied() {
+  local label="$1"
+  check_status "${label} GET /metrics" "404" "${API_URL}/metrics"
+  if [[ -n "${RELAYGRID_API_KEY:-}" ]]; then
+    check_status "${label} Authenticated GET /metrics" "404" \
+      -H "X-API-Key: ${RELAYGRID_API_KEY}" "${API_URL}/metrics"
+  fi
+}
+
+METRICS_ENABLED="${METRICS_ENABLED:-true}"
+case "${METRICS_ENABLED}" in
+  true|1|yes|on)
+    METRICS_ACCESS="${METRICS_ACCESS:-public}"
+    case "${METRICS_ACCESS}" in
+      public)
+        check_status "GET /metrics (intentionally public, METRICS_ACCESS=${METRICS_ACCESS})" "200" "${API_URL}/metrics"
+        ;;
+      disabled)
+        check_metrics_denied "GET /metrics (disabled, METRICS_ACCESS=${METRICS_ACCESS})"
+        ;;
+      api_key)
+        check_status "Unauthenticated GET /metrics (METRICS_ACCESS=api_key)" "404" "${API_URL}/metrics"
+        if [[ -n "${RELAYGRID_API_KEY:-}" ]]; then
+          check_status "Authenticated GET /metrics (METRICS_ACCESS=api_key)" "200" \
+            -H "X-API-Key: ${RELAYGRID_API_KEY}" "${API_URL}/metrics"
+        else
+          echo "SKIP: Set RELAYGRID_API_KEY to verify authenticated /metrics access."
+        fi
+        ;;
+      *)
+        echo "ERROR: METRICS_ACCESS must be public, api_key, or disabled (got '${METRICS_ACCESS}')" >&2
+        exit 1
+        ;;
+    esac
     ;;
-  disabled)
-    check_status "GET /metrics (disabled, METRICS_ACCESS=${METRICS_ACCESS})" "404" "${API_URL}/metrics"
-    ;;
-  api_key)
-    check_status "Unauthenticated GET /metrics (METRICS_ACCESS=api_key)" "404" "${API_URL}/metrics"
-    if [[ -n "${RELAYGRID_API_KEY:-}" ]]; then
-      check_status "Authenticated GET /metrics (METRICS_ACCESS=api_key)" "200" \
-        -H "X-API-Key: ${RELAYGRID_API_KEY}" "${API_URL}/metrics"
-    else
-      echo "SKIP: Set RELAYGRID_API_KEY to verify authenticated /metrics access."
-    fi
+  false|0|no|off)
+    check_metrics_denied "GET /metrics (METRICS_ENABLED=${METRICS_ENABLED})"
     ;;
   *)
-    echo "ERROR: METRICS_ACCESS must be public, api_key, or disabled (got '${METRICS_ACCESS}')" >&2
+    echo "ERROR: METRICS_ENABLED must be a boolean (got '${METRICS_ENABLED}')" >&2
     exit 1
     ;;
 esac
