@@ -42,6 +42,17 @@ def _column_exists(connection: psycopg.Connection, table_name: str, column_name:
     return bool(row and row[0])
 
 
+def _index_exists(connection: psycopg.Connection, index_name: str) -> bool:
+    row = connection.execute(
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM pg_indexes "
+        "  WHERE schemaname = current_schema() AND indexname = %s"
+        ")",
+        (index_name,),
+    ).fetchone()
+    return bool(row and row[0])
+
+
 def _adopt_existing_schema(connection: psycopg.Connection, available: list[str]) -> set[str]:
     """Record already-present baseline migrations on pre-tracking installations."""
     adopted: set[str] = set()
@@ -78,6 +89,14 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
     )
     if has_0001 and has_audit_logs and "0004_security_audit_log.sql" in available:
         adopted.add("0004_security_audit_log.sql")
+
+    if (
+        has_0001
+        and _index_exists(connection, "ix_events_created_at")
+        and _index_exists(connection, "ix_delivery_attempts_started_at")
+        and "0005_analytics_time_indexes.sql" in available
+    ):
+        adopted.add("0005_analytics_time_indexes.sql")
 
     if (
         has_0001
