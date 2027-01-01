@@ -618,6 +618,8 @@ target. Destination registration and fan-out are not implemented yet.
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
 | `MAX_DELIVERY_ATTEMPTS` | `5` | integer `>= 1` | Worker retry cap |
 | `WORKER_BATCH_SIZE` | `10` | integer `>= 1` | Worker claim batch size |
+| `FAILURE_ALERT_WEBHOOK_URL` | unset | HTTP(S) URL subject to delivery network policy | Optional terminal-failure alerts |
+| `FAILURE_ALERT_COOLDOWN_SECONDS` | `60` | finite number `0.1..86400` | Alert cooldown per error code and worker process |
 | `EVENT_RETENTION_DAYS` | `30` | integer `0..36500`; `0` disables cleanup | Worker terminal event retention |
 | `EVENT_RETENTION_BATCH_SIZE` | `100` | integer `1..10000` | Maximum terminal events deleted per cleanup transaction |
 | `EVENT_RETENTION_INTERVAL_SECONDS` | `60` | finite number `>= 1` | Worker cleanup interval |
@@ -635,6 +637,7 @@ target. Destination registration and fan-out are not implemented yet.
 
 All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `METRICS_ACCESS`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
 
+
 ### Terminal event retention
 
 Workers periodically delete delivered and failed events whose terminal timestamp
@@ -650,6 +653,24 @@ kept for the same retention period and becomes reusable when the event is
 deleted; clients should avoid reusing keys inside that period. Set
 `EVENT_RETENTION_DAYS=0` to disable cleanup. This feature adds no schema
 migration.
+
+### Terminal-failure alerts
+
+Set `FAILURE_ALERT_WEBHOOK_URL` on the worker to receive best-effort JSON alerts
+when deliveries reach terminal failure, including lease exhaustion. Alerts use
+the delivery network policy and send only `event_id`, `event_type`, `attempts`,
+`error_code`, `occurred_at`, and `suppressed_count`. The worker submits them
+after commit, with a three-second dispatch deadline and no alert retries.
+Query suffixes are omitted from event type labels.
+
+The first failure per error code can alert immediately. The worker coalesces
+subsequent failures into a summary when the cooldown expires. Its fixed-size
+in-memory buffer keeps one summary per code, and is discarded at shutdown.
+Each worker process has its own cooldown. Use
+`relaygrid_failure_alerts_total` with the outcome labels `sent`, `suppressed` and
+`error` to track
+successful requests, individual events folded into summaries, and failed
+alert attempts.
 
 ### Install dependencies
 

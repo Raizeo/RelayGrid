@@ -56,6 +56,12 @@ DELIVERY_ATTEMPTS_TOTAL = Counter(
     labelnames=("outcome",),
 )
 
+FAILURE_ALERTS_TOTAL = Counter(
+    "relaygrid_failure_alerts_total",
+    "Total terminal-failure alert outcomes.",
+    labelnames=("outcome",),
+)
+
 DELIVERY_DURATION_SECONDS = Histogram(
     "relaygrid_delivery_duration_seconds",
     "Outbound webhook delivery attempt duration in seconds.",

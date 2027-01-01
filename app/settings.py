@@ -72,6 +72,8 @@ class WorkerSettings:
     event_retention_days: int = 30
     event_retention_batch_size: int = 100
     event_retention_interval_seconds: float = 60.0
+    failure_alert_webhook_url: str | None = field(default=None, repr=False)
+    failure_alert_cooldown_seconds: float = 60.0
     # repr=False keeps the secret out of logged or printed settings.
     delivery_signing_secret: str | None = field(default=None, repr=False)
     delivery_ca_bundle_path: str | None = None
@@ -337,7 +339,21 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
             "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH"
         )
 
+    alert_url = (env.get("FAILURE_ALERT_WEBHOOK_URL") or "").strip()
+    if alert_url:
+        try:
+            parsed = urlsplit(alert_url)
+            valid = parsed.scheme in {"http", "https"} and parsed.hostname is not None
+        except ValueError:
+            valid = False
+        if not valid:
+            raise SettingsError("FAILURE_ALERT_WEBHOOK_URL must be a valid http:// or https:// URL")
+
     return WorkerSettings(
+        failure_alert_webhook_url=alert_url or None,
+        failure_alert_cooldown_seconds=_parse_float(
+            env, "FAILURE_ALERT_COOLDOWN_SECONDS", 60.0, min_value=0.1, max_value=86_400.0
+        ),
         delivery_signing_secret=signing_secret if signing_secret.strip() else None,
         delivery_ca_bundle_path=ca_bundle_path,
         delivery_client_cert_path=client_cert_path,
