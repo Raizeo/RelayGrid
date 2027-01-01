@@ -2,8 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { RotateCcw, Send, X } from "lucide-react";
-import { ApiError, createEvent } from "@/lib/api";
+import { RelayGridApiError, createEvent } from "@/lib/api";
 import { useApp } from "@/components/providers/app-provider";
+import { ErrorBanner } from "@/components/ui/primitives";
 
 const DEFAULT_PAYLOAD = `{
   "payment_id": "pay_demo_001",
@@ -16,14 +17,14 @@ export function SendEventModal() {
   const [eventType, setEventType] = useState("payment.succeeded");
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [payloadText, setPayloadText] = useState(DEFAULT_PAYLOAD);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<RelayGridApiError | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!sendEventOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !submitting) {
-        setError("");
+        setError(null);
         setSendEventOpen(false);
       }
     };
@@ -35,16 +36,16 @@ export function SendEventModal() {
 
   const close = () => {
     if (submitting) return;
-    setError("");
+    setError(null);
     setSendEventOpen(false);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
+    setError(null);
     const trimmedType = eventType.trim();
     if (!trimmedType) {
-      setError("Event type is required.");
+      setError(new RelayGridApiError(0, "Event type is required."));
       return;
     }
 
@@ -52,11 +53,11 @@ export function SendEventModal() {
     try {
       parsed = JSON.parse(payloadText);
     } catch {
-      setError("Payload must be valid JSON.");
+      setError(new RelayGridApiError(0, "Payload must be valid JSON."));
       return;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      setError("Payload must be a JSON object.");
+      setError(new RelayGridApiError(0, "Payload must be a JSON object."));
       return;
     }
 
@@ -75,11 +76,11 @@ export function SendEventModal() {
       setSendEventOpen(false);
       refreshApiConnection();
     } catch (err) {
-      if (err instanceof ApiError) {
-        setError(err.requestId ? `${err.detail} (request ${err.requestId})` : err.detail);
-      } else {
-        setError("Failed to submit event.");
-      }
+      setError(
+        err instanceof RelayGridApiError
+          ? err
+          : new RelayGridApiError(0, "Failed to submit event."),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -157,9 +158,12 @@ export function SendEventModal() {
           </label>
 
           {error && (
-            <div className="banner banner-error" role="alert" style={{ marginBottom: 0 }}>
-              <span>{error}</span>
-            </div>
+            <ErrorBanner
+              detail={error.detail}
+              code={error.code}
+              requestId={error.requestId}
+              details={error.details}
+            />
           )}
         </div>
 

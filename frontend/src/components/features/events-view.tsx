@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Plus, RefreshCw, Search, X } from "lucide-react";
-import { ApiError, listEvents } from "@/lib/api";
+import { RelayGridApiError, isAbortError, listEvents } from "@/lib/api";
 import { formatRelative, formatUtc, shortId } from "@/lib/format";
 import type { ApiEvent, EventSort } from "@/lib/types";
 import { useApp } from "@/components/providers/app-provider";
@@ -30,7 +30,7 @@ export function EventsView() {
   const [items, setItems] = useState<ApiEvent[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<RelayGridApiError | null>(null);
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState<ApiEvent | null>(null);
 
@@ -66,11 +66,15 @@ export function EventsView() {
         if (controller.signal.aborted) return;
         setItems(page.items);
         setTotal(page.total);
-        setError("");
+        setError(null);
       })
       .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setError(err instanceof ApiError ? err.detail : "Could not load events.");
+        if (isAbortError(err, controller.signal)) return;
+        setError(
+          err instanceof RelayGridApiError
+            ? err
+            : new RelayGridApiError(0, "Could not load events."),
+        );
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -191,7 +195,12 @@ export function EventsView() {
 
         {error && (
           <div style={{ padding: 16 }}>
-            <ErrorBanner detail={error} />
+            <ErrorBanner
+              detail={error.detail}
+              code={error.code}
+              requestId={error.requestId}
+              details={error.details}
+            />
           </div>
         )}
 

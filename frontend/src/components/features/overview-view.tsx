@@ -22,7 +22,14 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ApiError, checkReady, getAnalyticsSummary, getSystemInfo, listEvents } from "@/lib/api";
+import {
+  RelayGridApiError,
+  checkReady,
+  getAnalyticsSummary,
+  getSystemInfo,
+  isAbortError,
+  listEvents,
+} from "@/lib/api";
 import { formatDuration, formatPercent, formatRelative, shortId } from "@/lib/format";
 import type { AnalyticsSummary, ApiEvent, SystemInfo, TimeRange } from "@/lib/types";
 import { useApp } from "@/components/providers/app-provider";
@@ -45,7 +52,7 @@ export function OverviewView() {
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [readyState, setReadyState] = useState<"checking" | "ready" | "unavailable">("checking");
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<RelayGridApiError | null>(null);
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState<ApiEvent | null>(null);
 
@@ -55,10 +62,16 @@ export function OverviewView() {
     Promise.all([
       getAnalyticsSummary(range, controller.signal),
       listEvents({ limit: 6, sort: "newest" }, controller.signal),
-      getSystemInfo(controller.signal).catch(() => null),
+      getSystemInfo(controller.signal).catch((err: unknown) => {
+        if (isAbortError(err, controller.signal)) throw err;
+        return null;
+      }),
       checkReady(undefined, controller.signal)
         .then(() => "ready" as const)
-        .catch(() => "unavailable" as const),
+        .catch((err: unknown) => {
+          if (isAbortError(err, controller.signal)) throw err;
+          return "unavailable" as const;
+        }),
     ])
       .then(([analytics, eventsPage, info, ready]) => {
         if (controller.signal.aborted) return;
@@ -66,11 +79,15 @@ export function OverviewView() {
         setRecentEvents(eventsPage.items);
         setSystemInfo(info);
         setReadyState(ready);
-        setError("");
+        setError(null);
       })
       .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setError(err instanceof ApiError ? err.detail : "Could not load overview metrics.");
+        if (isAbortError(err, controller.signal)) return;
+        setError(
+          err instanceof RelayGridApiError
+            ? err
+            : new RelayGridApiError(0, "Could not load overview metrics."),
+        );
         setReadyState("unavailable");
       })
       .finally(() => {
@@ -122,7 +139,10 @@ export function OverviewView() {
       {error && (
         <ErrorBanner
           title="Unable to reach RelayGrid API"
-          detail={error}
+          detail={error.detail}
+          code={error.code}
+          requestId={error.requestId}
+          details={error.details}
           action={
             <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
               <button
