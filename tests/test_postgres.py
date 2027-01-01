@@ -66,6 +66,19 @@ def test_migrated_tables_match_the_models(postgres):
         assert columns(engine, table.name) == expected
 
 
+def test_analytics_time_indexes_exist(postgres):
+    inspector = inspect(postgres.kw["bind"])
+    for table, column in (
+        ("events", "created_at"),
+        ("delivery_attempts", "started_at"),
+    ):
+        indexes = {
+            index["name"]: index["column_names"]
+            for index in inspector.get_indexes(table)
+        }
+        assert indexes[f"ix_{table}_{column}"] == [column]
+
+
 def test_audit_log_indexes_and_immutability(postgres):
     engine = postgres.kw["bind"]
     indexes = {index["name"] for index in inspect(engine).get_indexes("audit_logs")}
