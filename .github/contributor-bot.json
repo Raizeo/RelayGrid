@@ -1,0 +1,30 @@
+{
+  "repo_name": "Raizeo/RelayGrid",
+  "default_branch": "feat/durable-delivery",
+  "contributing_url": "https://github.com/Raizeo/RelayGrid/blob/feat/durable-delivery/CONTRIBUTING.md",
+  "code_of_conduct_url": "https://github.com/Raizeo/RelayGrid/blob/feat/durable-delivery/CODE_OF_CONDUCT.md",
+  "swoc_label": "SWoC27",
+  "difficulty_labels": ["Easy", "Medium", "hard", "advanced"],
+  "excluded_labels": ["duplicate", "invalid", "wontfix", "question"],
+  "require_eligible_label": false,
+  "allow_non_swoc_contributors": true,
+  "max_active_assignments": 3,
+  "maintainers": ["Raizeo"],
+  "maintainer_associations": ["OWNER", "MEMBER", "COLLABORATOR"],
+  "maintainer_permissions": ["admin", "maintain", "write"],
+  "inactivity": {
+    "first_reminder_days": 5,
+    "second_reminder_days": 8,
+    "maintainer_notify_days": 10,
+    "auto_release_enabled": false,
+    "auto_release_days": 14,
+    "min_substantive_comment_chars": 25
+  },
+  "dashboard": {
+    "enabled": false,
+    "output_dir": "contributor-dashboard",
+    "title": "RelayGrid Contributor Activity"
+  },
+  "dry_run": false,
+  "natural_language_claims": true
+}

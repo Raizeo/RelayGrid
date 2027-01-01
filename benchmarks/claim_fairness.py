@@ -54,9 +54,10 @@ def seed(engine, groups: dict[str, int], history: int = 0, scheduled: int = 0) -
         for status, count in (("delivered", history), ("retry_scheduled", scheduled)):
             connection.execute(
                 text(
-                    "INSERT INTO events (id, event_type, payload, status, attempts, created_at, next_attempt_at) "
+                    "INSERT INTO events (id, event_type, payload, status, attempts, created_at, next_attempt_at, delivered_at) "
                     "SELECT gen_random_uuid(), 'a', '{}'::jsonb, CAST(:status AS varchar), 1, now() - interval '2 hours', "
-                    "CASE WHEN CAST(:status AS varchar) = 'retry_scheduled' THEN now() + interval '1 day' END "
+                    "CASE WHEN CAST(:status AS varchar) = 'retry_scheduled' THEN now() + interval '1 day' END, "
+                    "CASE WHEN CAST(:status AS varchar) = 'delivered' THEN now() END "
                     "FROM generate_series(1, :count)"
                 ),
                 {"status": status, "count": count},

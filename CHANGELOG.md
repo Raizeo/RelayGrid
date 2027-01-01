@@ -8,6 +8,7 @@ The project is currently under active development.
 
 ### Added
 - Fair claiming: due events of different event types take turns, and expired leases are claimed first.
+- SHA-256 digest of every event payload, checked on inspection and replay.
 - Initial FastAPI webhook ingestion endpoint.
 - Versioned payload schemas with a backward compatibility check, optional validation at ingestion, and the schema version stored on each event.
 - PostgreSQL-backed event persistence.

@@ -82,6 +82,11 @@ Tenant isolation, persisted destination management, and delivery metrics are pla
 
 ## API
 
+The [OpenAPI snapshot](docs/api/openapi.json) lists the routes and schemas exposed
+by FastAPI. Run `python scripts/export_openapi.py --check` to compare it with the
+current app without starting the server or connecting to a database. See the
+[contract update instructions](CONTRIBUTING.md#openapi-contract) for API changes.
+
 ### Submit an event
 
 `POST /v1/events`
@@ -98,6 +103,18 @@ Example request:
   }
 }
 ```
+
+### Analytics summary
+
+`GET /v1/analytics/summary?range=24h` returns 24 hourly buckets. Use `7d` or
+`30d` for daily buckets. Each window includes the current UTC bucket and
+excludes the start of the next one. Events use creation time and attempts
+use start time.
+
+Latency ignores missing durations and treats negative durations as zero.
+The p95 is the sample at rank `ceil(0.95 × sample count)` in ascending order,
+without interpolation. The eight most frequent event types break ties by name.
+The five most recent failures break timestamp ties by descending event ID.
 
 ### Health check
 
@@ -368,6 +385,22 @@ system are not implemented. Configure browser origins with
 `RELAYGRID_CORS_ORIGINS` as a comma-separated list.
 Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
 (default 1 MiB).
+
+### Payload integrity
+
+Each accepted event stores `payload_sha256`, a SHA-256 of the payload written as canonical JSON (sorted keys, no extra spaces, UTF-8). Event responses include it with `integrity_verified`:
+
+| `integrity_verified` | Meaning |
+| --- | --- |
+| `true` | The stored payload matches its digest |
+| `false` | The stored payload was changed after it was accepted |
+| `null` | The event has no digest (stored before this was added) |
+
+Replaying an event whose payload no longer matches returns `500` with `{"detail": "payload_integrity_mismatch"}` and writes a `payload_integrity_mismatch` log with the event and request IDs, never the payload. No new event is created.
+
+The digest detects accidental changes, such as database corruption or a faulty migration. It is not a signature: someone who can edit the row can also edit the digest.
+
+Run `python -m app.db.migrate` when upgrading, to add the column.
 
 ### Response and error examples
 

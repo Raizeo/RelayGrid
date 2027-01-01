@@ -264,7 +264,6 @@ def test_exhaustion_on_reclaim_uses_exhausted_metric_not_delivery_failed(databas
             status="processing",
             attempts=1,
             processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
-            next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=1),
         )
         db.add(stale)
         db.flush()
