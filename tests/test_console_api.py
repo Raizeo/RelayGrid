@@ -1,6 +1,9 @@
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from app.db.models import DeliveryAttempt, Event
+from app.receiver import console_api
 from app.receiver.console_api import sanitize_target_origin
 
 
@@ -134,3 +137,138 @@ def test_system_info_never_exposes_secrets(client, monkeypatch):
     assert "super-secret-key-xyz" not in resp.text
     assert "tok_pass" not in resp.text
     assert "private" not in resp.text
+
+
+NOW = datetime(2026, 3, 15, 10, 30, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    monkeypatch.setattr(console_api, "_utcnow", lambda: NOW)
+
+
+def make_event(event_type="a", status="delivered", created_at=NOW, **values):
+    return Event(
+        event_type=event_type,
+        payload={},
+        status=status,
+        created_at=created_at,
+        **values,
+    )
+
+
+def summary(client, range_key="24h"):
+    response = client.get(f"/v1/analytics/summary?range={range_key}")
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize("range_key,size", [("24h", 24), ("7d", 7), ("30d", 30)])
+def test_analytics_empty_window(client, frozen_now, range_key, size):
+    data = summary(client, range_key)
+
+    assert len(data["series"]) == size
+    assert set(data["totals"].values()) == {0}
+    for field in ("delivery_rate", "retry_rate", "avg_latency_ms", "p95_latency_ms"):
+        assert data[field] is None
+    assert [b["percentage"] for b in data["latency_distribution"]] == [0.0] * 4
+    assert data["top_event_types"] == []
+    assert data["recent_failures"] == []
+
+
+@pytest.mark.parametrize(
+    "range_key,size,step",
+    [
+        ("24h", 24, timedelta(hours=1)),
+        ("7d", 7, timedelta(days=1)),
+        ("30d", 30, timedelta(days=1)),
+    ],
+)
+def test_analytics_bucket_boundaries(
+    client, database, frozen_now, range_key, size, step
+):
+    end = NOW.replace(minute=0)
+    if range_key != "24h":
+        end = end.replace(hour=0)
+    end += step
+    start = end - step * size
+    tick = timedelta(microseconds=1)
+    with database() as db:
+        db.add_all(
+            make_event(created_at=at)
+            for at in (start - tick, start, start + step - tick, start + step,
+                       end - tick, end)
+        )
+        db.commit()
+
+    data = summary(client, range_key)
+    received = [point["received"] for point in data["series"]]
+
+    assert data["totals"]["received"] == 4
+    assert (received[0], received[1], received[-1]) == (2, 1, 1)
+    assert sum(received) == 4
+
+
+def test_analytics_top_types_and_recent_failures(client, database, frozen_now):
+    with database() as db:
+        # type-0 has 10 events, type-1 has 9, ... type-9 has 1.
+        for index in range(10):
+            db.add_all(make_event(f"type-{index}") for _ in range(10 - index))
+        db.add_all(
+            make_event(
+                "boom",
+                status="failed",
+                created_at=NOW - timedelta(minutes=minutes),
+                last_error=str(minutes),
+            )
+            for minutes in range(7)
+        )
+        db.commit()
+
+    data = summary(client)
+
+    assert {row["event_type"] for row in data["top_event_types"]} == {
+        "boom", *(f"type-{index}" for index in range(7)),
+    }
+    assert [row["count"] for row in data["top_event_types"]] == [
+        10, 9, 8, 7, 7, 6, 5, 4,
+    ]
+    assert [row["last_error"] for row in data["recent_failures"]] == [
+        "0", "1", "2", "3", "4",
+    ]
+
+
+def test_analytics_attempt_rates_and_latency(client, database, frozen_now):
+    durations = [99, 100, 499, 500, 1999, 2000, None]
+    statuses = ["delivered"] * 4 + ["retry_scheduled", "interrupted", "processing"]
+    with database() as db:
+        event = make_event()
+        db.add(event)
+        db.flush()
+        db.add_all(
+            DeliveryAttempt(
+                event_id=event.id,
+                attempt_number=number,
+                status=status,
+                started_at=NOW,
+                duration_ms=duration,
+            )
+            for number, (status, duration) in enumerate(
+                zip(statuses, durations, strict=True), start=1
+            )
+        )
+        db.commit()
+
+    data = summary(client)
+
+    assert data["attempt_counts"] == {
+        "delivered": 4,
+        "retry_scheduled": 1,
+        "failed": 0,
+        "interrupted": 1,
+        "processing": 1,
+    }
+    assert data["retry_rate"] == 28.6
+    assert data["delivery_rate"] == 100.0
+    assert data["avg_latency_ms"] == 866.2
+    assert [b["count"] for b in data["latency_distribution"]] == [1, 2, 2, 1]

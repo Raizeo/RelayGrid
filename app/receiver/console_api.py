@@ -30,6 +30,10 @@ def _aware_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def sanitize_target_origin(url: str) -> str:
     """Return scheme://host[:port] with userinfo, path, query, and fragment stripped."""
     try:
@@ -262,7 +266,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
         db: Session = Depends(get_db),
         _: None = Depends(auth_dependency),
     ):
-        now = datetime.now(timezone.utc)
+        now = _utcnow()
         if range_key == "24h":
             bucket_count = 24
             step = timedelta(hours=1)
