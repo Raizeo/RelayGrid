@@ -42,6 +42,17 @@ def _column_exists(connection: psycopg.Connection, table_name: str, column_name:
     return bool(row and row[0])
 
 
+def _index_exists(connection: psycopg.Connection, table_name: str, index_name: str) -> bool:
+    row = connection.execute(
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM pg_indexes "
+        "  WHERE schemaname = current_schema() AND tablename = %s AND indexname = %s"
+        ")",
+        (table_name, index_name),
+    ).fetchone()
+    return bool(row and row[0])
+
+
 def _adopt_existing_schema(connection: psycopg.Connection, available: list[str]) -> set[str]:
     """Record already-present baseline migrations on pre-tracking installations."""
     adopted: set[str] = set()
@@ -78,6 +89,19 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
     )
     if has_0001 and has_audit_logs and "0004_security_audit_log.sql" in available:
         adopted.add("0004_security_audit_log.sql")
+
+    has_composite_indexes = has_0001 and all(
+        _index_exists(connection, table_name, index_name)
+        for table_name, index_name in (
+            ("events", "ix_events_created_at_id"),
+            ("events", "ix_events_status_created_at_id"),
+            ("events", "ix_events_attempts_created_at_id"),
+            ("delivery_attempts", "ix_delivery_attempts_started_at_attempt_number_id"),
+            ("delivery_attempts", "ix_delivery_attempts_status_started_at_attempt_number_id"),
+        )
+    )
+    if has_composite_indexes and "0005_composite_event_attempt_indexes.sql" in available:
+        adopted.add("0005_composite_event_attempt_indexes.sql")
 
     if adopted:
         with connection.transaction():

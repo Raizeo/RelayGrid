@@ -26,6 +26,11 @@ def utcnow() -> datetime:
 
 class Event(Base):
     __tablename__ = "events"
+    __table_args__ = (
+        Index("ix_events_created_at_id", "created_at", "id"),
+        Index("ix_events_status_created_at_id", "status", "created_at", "id"),
+        Index("ix_events_attempts_created_at_id", "attempts", "created_at", "id"),
+    )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_type = mapped_column(String(255), nullable=False, index=True)
@@ -44,7 +49,22 @@ class Event(Base):
 
 class DeliveryAttempt(Base):
     __tablename__ = "delivery_attempts"
-    __table_args__ = (UniqueConstraint("event_id", "attempt_number"),)
+    __table_args__ = (
+        UniqueConstraint("event_id", "attempt_number"),
+        Index(
+            "ix_delivery_attempts_started_at_attempt_number_id",
+            "started_at",
+            "attempt_number",
+            "id",
+        ),
+        Index(
+            "ix_delivery_attempts_status_started_at_attempt_number_id",
+            "status",
+            "started_at",
+            "attempt_number",
+            "id",
+        ),
+    )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_id = mapped_column(Uuid(as_uuid=True), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)

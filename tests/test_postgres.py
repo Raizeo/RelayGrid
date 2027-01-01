@@ -66,6 +66,42 @@ def test_migrated_tables_match_the_models(postgres):
         assert columns(engine, table.name) == expected
 
 
+def test_event_and_attempt_composite_indexes(postgres):
+    engine = postgres.kw["bind"]
+    inspector = inspect(engine)
+
+    event_indexes = {
+        index["name"]: index["column_names"] for index in inspector.get_indexes("events")
+    }
+    expected_event_indexes = {
+        "ix_events_created_at_id": ["created_at", "id"],
+        "ix_events_status_created_at_id": ["status", "created_at", "id"],
+        "ix_events_attempts_created_at_id": ["attempts", "created_at", "id"],
+    }
+    for name, expected_columns in expected_event_indexes.items():
+        assert event_indexes.get(name) == expected_columns
+
+    attempt_indexes = {
+        index["name"]: index["column_names"]
+        for index in inspector.get_indexes("delivery_attempts")
+    }
+    expected_attempt_indexes = {
+        "ix_delivery_attempts_started_at_attempt_number_id": [
+            "started_at",
+            "attempt_number",
+            "id",
+        ],
+        "ix_delivery_attempts_status_started_at_attempt_number_id": [
+            "status",
+            "started_at",
+            "attempt_number",
+            "id",
+        ],
+    }
+    for name, expected_columns in expected_attempt_indexes.items():
+        assert attempt_indexes.get(name) == expected_columns
+
+
 def test_audit_log_indexes_and_immutability(postgres):
     engine = postgres.kw["bind"]
     indexes = {index["name"] for index in inspect(engine).get_indexes("audit_logs")}
