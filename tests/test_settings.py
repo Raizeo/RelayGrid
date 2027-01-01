@@ -36,6 +36,9 @@ def test_defaults_with_database_url():
     assert settings.worker.retry_backoff_base_seconds == 2.0
     assert settings.worker.retry_backoff_max_seconds == 300.0
     assert settings.worker.retry_after_max_seconds == 86_400.0
+    assert settings.worker.db_max_consecutive_failures == 5
+    assert settings.worker.db_retry_backoff_base_seconds == 1.0
+    assert settings.worker.db_retry_backoff_max_seconds == 30.0
     assert settings.worker.metrics_host == "127.0.0.1"
     assert settings.worker.metrics_port == 9000
     assert settings.worker.queue_metrics_refresh_seconds == 15.0
@@ -72,6 +75,9 @@ def test_env_example_preserves_valid_defaults():
     assert settings.worker.retry_backoff_base_seconds == 2.0
     assert settings.worker.retry_backoff_max_seconds == 300.0
     assert settings.worker.retry_after_max_seconds == 86_400.0
+    assert settings.worker.db_max_consecutive_failures == 5
+    assert settings.worker.db_retry_backoff_base_seconds == 1.0
+    assert settings.worker.db_retry_backoff_max_seconds == 30.0
     assert settings.worker.metrics_host == "127.0.0.1"
     assert settings.worker.metrics_port == 9000
     assert settings.worker.queue_metrics_refresh_seconds == 15.0
@@ -108,6 +114,9 @@ def test_valid_overrides_and_component_database_config():
             "RETRY_BACKOFF_BASE_SECONDS": "1.5",
             "RETRY_BACKOFF_MAX_SECONDS": "1.5",
             "RETRY_AFTER_MAX_SECONDS": "3600",
+            "WORKER_DB_MAX_CONSECUTIVE_FAILURES": "8",
+            "WORKER_DB_RETRY_BACKOFF_BASE_SECONDS": "0.5",
+            "WORKER_DB_RETRY_BACKOFF_MAX_SECONDS": "12.5",
             "WORKER_METRICS_HOST": "0.0.0.0",
             "WORKER_METRICS_PORT": "0",
             "QUEUE_METRICS_REFRESH_SECONDS": "30",
@@ -139,6 +148,9 @@ def test_valid_overrides_and_component_database_config():
     assert settings.worker.retry_backoff_base_seconds == 1.5
     assert settings.worker.retry_backoff_max_seconds == 1.5
     assert settings.worker.retry_after_max_seconds == 3600.0
+    assert settings.worker.db_max_consecutive_failures == 8
+    assert settings.worker.db_retry_backoff_base_seconds == 0.5
+    assert settings.worker.db_retry_backoff_max_seconds == 12.5
     assert settings.worker.metrics_host == "0.0.0.0"
     assert settings.worker.metrics_port == 0
     assert settings.worker.queue_metrics_refresh_seconds == 30.0
@@ -188,6 +200,11 @@ def test_missing_database_configuration_fails_with_setting_names_and_no_secrets(
         ("RETRY_BACKOFF_BASE_SECONDS", "two"),
         ("RETRY_BACKOFF_MAX_SECONDS", "-inf"),
         ("RETRY_AFTER_MAX_SECONDS", "later"),
+        ("WORKER_DB_MAX_CONSECUTIVE_FAILURES", "five"),
+        ("WORKER_DB_MAX_CONSECUTIVE_FAILURES", "1.5"),
+        ("WORKER_DB_RETRY_BACKOFF_BASE_SECONDS", "fast"),
+        ("WORKER_DB_RETRY_BACKOFF_BASE_SECONDS", "nan"),
+        ("WORKER_DB_RETRY_BACKOFF_MAX_SECONDS", "inf"),
         ("WORKER_METRICS_PORT", "http"),
         ("QUEUE_METRICS_REFRESH_SECONDS", "often"),
         ("EVENT_RETENTION_DAYS", "forever"),
@@ -225,6 +242,15 @@ def test_invalid_numeric_types_fail_with_setting_name(key, value):
         (
             {"RETRY_BACKOFF_BASE_SECONDS": "10", "RETRY_BACKOFF_MAX_SECONDS": "5"},
             "RETRY_BACKOFF_MAX_SECONDS",
+        ),
+        ({"WORKER_DB_MAX_CONSECUTIVE_FAILURES": "0"}, "WORKER_DB_MAX_CONSECUTIVE_FAILURES"),
+        ({"WORKER_DB_RETRY_BACKOFF_BASE_SECONDS": "0.05"}, "WORKER_DB_RETRY_BACKOFF_BASE_SECONDS"),
+        (
+            {
+                "WORKER_DB_RETRY_BACKOFF_BASE_SECONDS": "5",
+                "WORKER_DB_RETRY_BACKOFF_MAX_SECONDS": "2",
+            },
+            "WORKER_DB_RETRY_BACKOFF_MAX_SECONDS",
         ),
         ({"WORKER_METRICS_PORT": "-1"}, "WORKER_METRICS_PORT"),
         ({"WORKER_METRICS_PORT": "65536"}, "WORKER_METRICS_PORT"),

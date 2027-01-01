@@ -59,6 +59,9 @@ class WorkerSettings:
     retry_backoff_base_seconds: float = 2.0
     retry_backoff_max_seconds: float = 300.0
     retry_after_max_seconds: float = 86_400.0
+    db_max_consecutive_failures: int = 5
+    db_retry_backoff_base_seconds: float = 1.0
+    db_retry_backoff_max_seconds: float = 30.0
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9000
     queue_metrics_refresh_seconds: float = 15.0
@@ -265,6 +268,10 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
 
     retry_base = _parse_float(env, "RETRY_BACKOFF_BASE_SECONDS", 2.0, min_value=0.1)
     retry_max = _parse_float(env, "RETRY_BACKOFF_MAX_SECONDS", 300.0, min_value=retry_base)
+    db_retry_base = _parse_float(env, "WORKER_DB_RETRY_BACKOFF_BASE_SECONDS", 1.0, min_value=0.1)
+    db_retry_max = _parse_float(
+        env, "WORKER_DB_RETRY_BACKOFF_MAX_SECONDS", 30.0, min_value=db_retry_base
+    )
 
     return WorkerSettings(
         delivery_url=_parse_http_url(env, "DELIVERY_URL", "http://127.0.0.1:8001/webhooks/test"),
@@ -286,6 +293,11 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         retry_after_max_seconds=_parse_float(
             env, "RETRY_AFTER_MAX_SECONDS", 86_400.0, min_value=0.0
         ),
+        db_max_consecutive_failures=_parse_int(
+            env, "WORKER_DB_MAX_CONSECUTIVE_FAILURES", 5, min_value=1
+        ),
+        db_retry_backoff_base_seconds=db_retry_base,
+        db_retry_backoff_max_seconds=db_retry_max,
         metrics_host=_parse_non_empty_str(env, "WORKER_METRICS_HOST", "127.0.0.1"),
         metrics_port=_parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535),
         queue_metrics_refresh_seconds=_parse_float(
