@@ -193,7 +193,18 @@ def test_database_unique_key_rolls_back_duplicate_transaction(database):
         assert db.scalar(select(func.count()).select_from(Event)) == 0
 
 
-@pytest.mark.parametrize("query", ["limit=0", "limit=201", "offset=-1", "status=not_a_status", f"event_type={'a' * 256}"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "limit=0",
+        "limit=201",
+        "offset=-1",
+        "status=not_a_status",
+        f"event_type={'a' * 256}",
+        "created_after=2026-01-01T00:00:00",
+        "created_after=2026-02-01T00:00:00Z&created_before=2026-01-01T00:00:00Z",
+    ],
+)
 def test_list_events_validates_query_parameters(client, query):
     response = client.get(f"/v1/events?{query}", headers={"X-Request-ID": "bad-query"})
     assert response.status_code == 422

@@ -94,7 +94,7 @@ def test_public_ips_are_allowed(ip_text):
 def test_nonstandard_ip_encodings_are_parsed_and_blocked(host, expected_ip):
     parsed = parse_ip_literal(host)
     assert parsed is not None
-    assert str(parsed) == expected_ip
+    assert parsed == ipaddress.ip_address(expected_ip)
     assert is_blocked_ip(parsed) is True
 
 

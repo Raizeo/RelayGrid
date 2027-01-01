@@ -25,6 +25,7 @@ from app import telemetry
 from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import AuditLog, DeliveryAttempt, Event
+from app.integrity import canonical_payload, payload_sha256, verify_payload
 from app.metrics import (
     EVENTS_INGESTED_TOTAL,
     EVENTS_REPLAYED_TOTAL,
@@ -296,6 +297,15 @@ class EventResponse(BaseModel):
     request_id: str | None = None
     schema_id: str | None = None
     schema_version: int | None = None
+    payload_sha256: str | None = None
+    # None for events stored without a digest.
+    integrity_verified: bool | None = None
+
+
+def event_response(event: Event) -> EventResponse:
+    response = EventResponse.model_validate(event)
+    response.integrity_verified = verify_payload(event.payload, event.payload_sha256)
+    return response
 
 
 class EventPage(BaseModel):
@@ -356,10 +366,6 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 def request_id_for(request: Request) -> str:
     return resolve_request_id(request)
-
-
-def canonical_payload(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
@@ -442,8 +448,8 @@ def readiness_check(db: Session = Depends(get_db)):
                 text(
                     "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
                     "last_error, created_at, delivered_at, idempotency_key, request_id, "
-                    "processing_started_at, traceparent, schema_id, schema_version "
-                    "FROM events LIMIT 1"
+                    "processing_started_at, traceparent, payload_sha256, "
+                    "schema_id, schema_version FROM events LIMIT 1"
                 )
             )
             db.execute(
@@ -484,23 +490,6 @@ def create_event(
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
-    def schema(value: Event) -> EventResponse:
-        return EventResponse(
-            id=value.id,
-            event_type=value.event_type,
-            payload=value.payload,
-            status=value.status,
-            attempts=value.attempts,
-            created_at=value.created_at,
-            delivered_at=value.delivered_at,
-            next_attempt_at=value.next_attempt_at,
-            last_error=value.last_error,
-            error_code=value.error_code,
-            request_id=value.request_id,
-            schema_id=value.schema_id,
-            schema_version=value.schema_version,
-        )
-
     def record_ingestion(outcome: str) -> None:
         request.state.ingestion_metric_recorded = True
         if metrics_enabled():
@@ -522,7 +511,7 @@ def create_event(
                 )
             response.status_code = 200
             record_ingestion("duplicate")
-            return schema(existing)
+            return event_response(existing)
 
     schema_version = None
     if event_data.schema_id is not None:
@@ -537,6 +526,7 @@ def create_event(
         payload=event_data.payload,
         idempotency_key=idempotency_key,
         request_id=request_id,
+        payload_sha256=payload_sha256(event_data.payload),
     )
     try:
         save_event(db, event)
@@ -553,7 +543,7 @@ def create_event(
                     ) from None
                 response.status_code = 200
                 record_ingestion("duplicate")
-                return schema(existing)
+                return event_response(existing)
         record_ingestion("error")
         logger.exception("event_persist_failed", extra={"fields": {"request_id": request_id}})
         raise HTTPException(status_code=500, detail="Failed to persist event") from None
@@ -565,7 +555,7 @@ def create_event(
 
     record_ingestion("accepted")
     logger.info("event_accepted", extra={"fields": {"event_id": str(event.id), "request_id": request_id}})
-    return schema(event)
+    return event_response(event)
 
 
 def _normalize_event_timestamp(value: datetime | None, field_name: str) -> datetime | None:
@@ -762,24 +752,7 @@ def list_events(
         )
 
     return EventPage(
-        items=[
-            EventResponse(
-                id=event.id,
-                event_type=event.event_type,
-                payload=event.payload,
-                status=event.status,
-                attempts=event.attempts,
-                created_at=event.created_at,
-                delivered_at=event.delivered_at,
-                next_attempt_at=event.next_attempt_at,
-                last_error=event.last_error,
-                error_code=event.error_code,
-                request_id=event.request_id,
-                schema_id=event.schema_id,
-                schema_version=event.schema_version,
-            )
-            for event in page_rows
-        ],
+        items=[event_response(event) for event in page_rows],
         total=db.scalar(count_query) or 0,
         limit=limit,
         offset=offset,
@@ -797,21 +770,7 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
     event = db.get(Event, event_id)
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found")
-    return EventResponse(
-        id=event.id,
-        event_type=event.event_type,
-        payload=event.payload,
-        status=event.status,
-        attempts=event.attempts,
-        created_at=event.created_at,
-        delivered_at=event.delivered_at,
-        next_attempt_at=event.next_attempt_at,
-        last_error=event.last_error,
-        error_code=event.error_code,
-        request_id=event.request_id,
-        schema_id=event.schema_id,
-        schema_version=event.schema_version,
-    )
+    return event_response(event)
 
 
 @app.get(
@@ -917,11 +876,23 @@ def replay_event(
         raise HTTPException(status_code=404, detail="Event not found")
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
+    if verify_payload(original.payload, original.payload_sha256) is False:
+        logger.error(
+            "payload_integrity_mismatch",
+            extra={"fields": {"event_id": str(original.id), "request_id": request_id}},
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="payload_integrity_mismatch",
+            headers={"X-Request-ID": request_id},
+        )
     replay = Event(
         id=uuid4(),
         event_type=original.event_type,
         payload=original.payload,
         request_id=request_id,
+        # Keep the original's digest; give an older event's copy one of its own.
+        payload_sha256=original.payload_sha256 or payload_sha256(original.payload),
         # The payload was validated when it was accepted; keep that record.
         schema_id=original.schema_id,
         schema_version=original.schema_version,
@@ -944,21 +915,7 @@ def replay_event(
         raise HTTPException(status_code=500, detail="Failed to persist event") from None
     if metrics_enabled():
         EVENTS_REPLAYED_TOTAL.labels(outcome="accepted").inc()
-    return EventResponse(
-        id=replay.id,
-        event_type=replay.event_type,
-        payload=replay.payload,
-        status=replay.status,
-        attempts=replay.attempts,
-        created_at=replay.created_at,
-        delivered_at=replay.delivered_at,
-        next_attempt_at=replay.next_attempt_at,
-        last_error=replay.last_error,
-        error_code=replay.error_code,
-        request_id=replay.request_id,
-        schema_id=replay.schema_id,
-        schema_version=replay.schema_version,
-    )
+    return event_response(replay)
 
 
 @app.post("/webhooks/test")

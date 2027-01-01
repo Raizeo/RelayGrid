@@ -329,7 +329,7 @@ def test_many_workers_claim_every_event_once(postgres):
 
 def test_workers_cannot_overspend_the_retry_budget(postgres, monkeypatch):
     monkeypatch.setattr(worker, "RETRY_BUDGET_MAX", 5)
-    add_events(postgres, 40, status="retry_scheduled", attempts=1)
+    add_events(postgres, 40, status="retry_scheduled", attempts=1, next_attempt_at=datetime.now(timezone.utc))
     start = Barrier(8)
 
     def work(_):
@@ -526,6 +526,160 @@ def test_claim_events_uses_postgres_clock_not_skewed_python_clock(postgres, monk
         assert db.get(Event, event_id).status == "processing"
 
 
+def test_postgres_enforces_event_and_attempt_timestamp_invariants(postgres):
+    engine = postgres.kw["bind"]
+    now = datetime.now(timezone.utc)
+
+    # All valid Event states are accepted via raw SQL.
+    valid_events = [
+        (uuid4(), "pending", None, None, None),
+        (uuid4(), "processing", now, None, None),
+        (uuid4(), "retry_scheduled", None, now + timedelta(seconds=10), None),
+        (uuid4(), "delivered", None, None, now),
+        (uuid4(), "failed", None, None, None),
+    ]
+    with engine.begin() as conn:
+        for eid, status, proc_at, next_at, deliv_at in valid_events:
+            conn.execute(
+                text(
+                    "INSERT INTO events (id, event_type, payload, status, processing_started_at, next_attempt_at, delivered_at) "
+                    "VALUES (:id, 'test.valid', '{}'::jsonb, :status, :proc_at, :next_at, :deliv_at)"
+                ),
+                {"id": eid, "status": status, "proc_at": proc_at, "next_at": next_at, "deliv_at": deliv_at},
+            )
+
+    # Invalid raw SQL Event updates are rejected by PostgreSQL.
+    pending_id = valid_events[0][0]
+    with pytest.raises(IntegrityError):
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE events SET status = 'processing' WHERE id = :id"),
+                {"id": pending_id},
+            )
+
+    # All valid DeliveryAttempt states are accepted via raw SQL.
+    valid_attempts = [
+        (1, "processing", now, None, None),
+        (2, "retry_scheduled", now, now + timedelta(seconds=1), now + timedelta(seconds=10)),
+        (3, "delivered", now, now + timedelta(seconds=1), None),
+        (4, "failed", now, now + timedelta(seconds=1), None),
+        (5, "interrupted", now, now + timedelta(seconds=1), None),
+    ]
+    with engine.begin() as conn:
+        for num, status, started_at, completed_at, next_retry_at in valid_attempts:
+            conn.execute(
+                text(
+                    "INSERT INTO delivery_attempts "
+                    "(id, event_id, attempt_number, status, started_at, completed_at, next_retry_at) "
+                    "VALUES (:id, :eid, :num, :status, :started_at, :completed_at, :next_retry_at)"
+                ),
+                {
+                    "id": uuid4(),
+                    "eid": pending_id,
+                    "num": num,
+                    "status": status,
+                    "started_at": started_at,
+                    "completed_at": completed_at,
+                    "next_retry_at": next_retry_at,
+                },
+            )
+
+
+def _prepare_pre_0005_schema(postgres_url, migrate, tmp_path):
+    """Apply migrations 0001..0004 without 0005, returning the full migrations dir."""
+    migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
+    pre_dir = tmp_path / "pre_0005"
+    pre_dir.mkdir()
+    for path in sorted(migrations_dir.glob("*.sql")):
+        if not path.name.startswith("0005_"):
+            (pre_dir / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    migrate(migration_dir=pre_dir)
+    return migrations_dir
+
+
+def test_migration_0005_succeeds_with_consistent_existing_records(postgres_url, migrate, tmp_path):
+    migrations_dir = _prepare_pre_0005_schema(postgres_url, migrate, tmp_path)
+    engine = create_engine(postgres_url)
+    now = datetime.now(timezone.utc)
+    try:
+        with engine.begin() as conn:
+            event_id = uuid4()
+            conn.execute(
+                text(
+                    "INSERT INTO events (id, event_type, payload, status, delivered_at) "
+                    "VALUES (:id, 'test.ok', '{}'::jsonb, 'delivered', :now)"
+                ),
+                {"id": event_id, "now": now},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO delivery_attempts "
+                    "(id, event_id, attempt_number, status, started_at, completed_at) "
+                    "VALUES (:id, :eid, 1, 'delivered', :started, :completed)"
+                ),
+                {"id": uuid4(), "eid": event_id, "started": now, "completed": now + timedelta(seconds=1)},
+            )
+
+        assert migrate(migration_dir=migrations_dir) == ["0005_timestamp_invariants.sql"]
+        with engine.connect() as conn:
+            constraints = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT conname FROM pg_constraint "
+                        "WHERE connamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())"
+                    )
+                ).all()
+            }
+            assert "ck_events_timestamp_invariants" in constraints
+            assert "ck_delivery_attempts_timestamp_invariants" in constraints
+    finally:
+        engine.dispose()
+
+
+def test_migration_0005_fails_actionably_on_inconsistent_existing_records(postgres_url, migrate, tmp_path):
+    import psycopg
+
+    migrations_dir = _prepare_pre_0005_schema(postgres_url, migrate, tmp_path)
+    engine = create_engine(postgres_url)
+    now = datetime.now(timezone.utc)
+    bad_event_id = uuid4()
+    bad_attempt_id = uuid4()
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO events (id, event_type, payload, status, processing_started_at) "
+                    "VALUES (:id, 'test.bad', '{}'::jsonb, 'processing', NULL)"
+                ),
+                {"id": bad_event_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO delivery_attempts "
+                    "(id, event_id, attempt_number, status, started_at, completed_at) "
+                    "VALUES (:id, :eid, 1, 'delivered', :started, NULL)"
+                ),
+                {"id": bad_attempt_id, "eid": bad_event_id, "started": now},
+            )
+
+        with pytest.raises(psycopg.errors.CheckViolation) as exc_info:
+            migrate(migration_dir=migrations_dir)
+
+        message = str(exc_info.value)
+        assert "0005_timestamp_invariants.sql" in message
+        assert "1 invalid events row(s)" in message
+        assert str(bad_event_id) in message
+        assert "1 invalid delivery_attempts row(s)" in message
+        assert str(bad_attempt_id) in message
+
+        with engine.connect() as conn:
+            versions = conn.execute(text("SELECT version FROM schema_migrations")).scalars().all()
+            assert "0005_timestamp_invariants.sql" not in versions
+    finally:
+        engine.dispose()
+
+
 def test_concurrent_schema_versions_and_activations(postgres):
     def create(n):
         with postgres() as db:
@@ -584,8 +738,8 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     migrate(migration_dir=tmp_path)
     engine = create_engine(postgres_url)
     insert = text(
-        "INSERT INTO events (id, event_type, payload, status, attempts, created_at) "
-        "VALUES (gen_random_uuid(), 'old.event', '{}', 'delivered', 1, now())"
+        "INSERT INTO events (id, event_type, payload, status, attempts, created_at, delivered_at) "
+        "VALUES (gen_random_uuid(), 'old.event', '{}', 'delivered', 1, now(), now())"
     )
     with engine.begin() as connection:
         connection.execute(insert)

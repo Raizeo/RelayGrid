@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import math
-from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit
@@ -13,7 +12,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
@@ -26,10 +25,6 @@ from app.receiver.errors import ErrorEnvelope
 from app.settings import get_settings
 
 RangeKey = Literal["24h", "7d", "30d"]
-
-
-def _aware_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 def sanitize_target_origin(url: str) -> str:
@@ -290,84 +285,137 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             window_start = window_end - step * bucket_count
             fmt = "%b %d"
 
-        events = db.scalars(
-            select(Event).where(Event.created_at >= window_start, Event.created_at < window_end)
-        ).all()
-        attempts = db.scalars(
-            select(DeliveryAttempt).where(
-                DeliveryAttempt.started_at >= window_start, DeliveryAttempt.started_at < window_end
-            )
-        ).all()
-
-        status_counts: Counter[str] = Counter()
-        type_totals: Counter[str] = Counter()
-        type_delivered: Counter[str] = Counter()
-        type_failed: Counter[str] = Counter()
-        buckets: dict[int, dict[str, int]] = defaultdict(lambda: {"received": 0, "delivered": 0, "failed": 0})
-        recent_failures_source: list[Event] = []
-
-        for event in events:
-            status_counts[event.status] += 1
-            type_totals[event.event_type] += 1
-            if event.status == "delivered":
-                type_delivered[event.event_type] += 1
-            elif event.status == "failed":
-                type_failed[event.event_type] += 1
-                recent_failures_source.append(event)
-
-            created = _aware_utc(event.created_at)
-            index = int((created - window_start).total_seconds() // step.total_seconds())
-            if 0 <= index < bucket_count:
-                buckets[index]["received"] += 1
-                if event.status == "delivered":
-                    buckets[index]["delivered"] += 1
-                elif event.status == "failed":
-                    buckets[index]["failed"] += 1
-
-        attempt_counts: Counter[str] = Counter()
-        durations: list[int] = []
-        latency_buckets = [0, 0, 0, 0]
-        for attempt in attempts:
-            attempt_counts[attempt.status] += 1
-            if attempt.duration_ms is not None:
-                ms = max(0, attempt.duration_ms)
-                durations.append(ms)
-                if ms < 100:
-                    latency_buckets[0] += 1
-                elif ms < 500:
-                    latency_buckets[1] += 1
-                elif ms < 2000:
-                    latency_buckets[2] += 1
-                else:
-                    latency_buckets[3] += 1
-
-        terminal_events = status_counts["delivered"] + status_counts["failed"]
-        delivery_rate = (
-            round((status_counts["delivered"] / terminal_events) * 100, 1) if terminal_events > 0 else None
+        event_window = and_(
+            Event.created_at >= window_start, Event.created_at < window_end
         )
-        total_attempts = len(attempts)
-        retried_attempts = attempt_counts["retry_scheduled"] + attempt_counts["interrupted"]
-        retry_rate = round((retried_attempts / total_attempts) * 100, 1) if total_attempts > 0 else None
-
-        avg_latency: float | None = None
-        p95_latency: float | None = None
-        if durations:
-            durations.sort()
-            avg_latency = round(sum(durations) / len(durations), 1)
-            rank = max(0, min(len(durations) - 1, math.ceil(0.95 * len(durations)) - 1))
-            p95_latency = float(durations[rank])
-
+        attempt_window = and_(
+            DeliveryAttempt.started_at >= window_start,
+            DeliveryAttempt.started_at < window_end,
+        )
+        # Compare exact UTC boundaries on both databases. In particular, SQLite's
+        # date functions can round the last microseconds into the next hour.
+        bucket = case(
+            *(
+                (Event.created_at < window_start + step * i, i - 1)
+                for i in range(1, bucket_count)
+            ),
+            else_=bucket_count - 1,
+        ).label("bucket")
+        event_counts = [
+            func.count().filter(Event.status == status).label(status)
+            for status in AnalyticsTotals.model_fields
+            if status != "received"
+        ]
+        buckets = {
+            row["bucket"]: row
+            for row in db.execute(
+                select(bucket, func.count().label("received"), *event_counts)
+                .where(event_window)
+                .group_by(bucket)
+            ).mappings()
+        }
+        totals = AnalyticsTotals(
+            **{
+                field: sum(row[field] for row in buckets.values())
+                for field in AnalyticsTotals.model_fields
+            }
+        )
         series = [
             AnalyticsSeriesPoint(
                 label=(window_start + step * i).strftime(fmt),
-                received=buckets[i]["received"],
-                delivered=buckets[i]["delivered"],
-                failed=buckets[i]["failed"],
+                received=buckets[i]["received"] if i in buckets else 0,
+                delivered=buckets[i]["delivered"] if i in buckets else 0,
+                failed=buckets[i]["failed"] if i in buckets else 0,
             )
             for i in range(bucket_count)
         ]
+        terminal = totals.delivered + totals.failed
+        delivery_rate = (
+            round(totals.delivered / terminal * 100, 1) if terminal else None
+        )
 
-        duration_total = len(durations)
+        count = func.count()
+        top_event_types = [
+            EventTypeBreakdown(
+                event_type=name,
+                count=total,
+                delivered=delivered,
+                failed=failed,
+                share=round(total / totals.received * 100, 1)
+                if totals.received
+                else 0.0,
+            )
+            for name, total, delivered, failed in db.execute(
+                select(
+                    Event.event_type,
+                    count,
+                    count.filter(Event.status == "delivered"),
+                    count.filter(Event.status == "failed"),
+                )
+                .where(event_window)
+                .group_by(Event.event_type)
+                .order_by(count.desc(), Event.event_type)
+                .limit(8)
+            )
+        ]
+        recent_failures = [
+            RecentFailureItem(**row)
+            for row in db.execute(
+                select(
+                    Event.id,
+                    Event.event_type,
+                    Event.attempts,
+                    Event.last_error,
+                    Event.created_at,
+                )
+                .where(event_window, Event.status == "failed")
+                .order_by(Event.created_at.desc(), Event.id.desc())
+                .limit(5)
+            ).mappings()
+        ]
+
+        duration = DeliveryAttempt.duration_ms
+        ms = case((duration < 0, 0), else_=duration)
+        stats = (
+            db.execute(
+                select(
+                    count.label("total"),
+                    *(
+                        count.filter(DeliveryAttempt.status == status).label(status)
+                        for status in AnalyticsAttemptCounts.model_fields
+                    ),
+                    func.count(duration).label("samples"),
+                    func.sum(ms).label("elapsed"),
+                    count.filter(ms < 100).label("fast"),
+                    count.filter(ms.between(100, 499)).label("medium"),
+                    count.filter(ms.between(500, 1999)).label("slow"),
+                    count.filter(ms >= 2000).label("long"),
+                ).where(attempt_window)
+            )
+            .mappings()
+            .one()
+        )
+        attempt_counts = AnalyticsAttemptCounts(
+            **{status: stats[status] for status in AnalyticsAttemptCounts.model_fields}
+        )
+        retries = attempt_counts.retry_scheduled + attempt_counts.interrupted
+        retry_rate = (
+            round(retries / stats["total"] * 100, 1) if stats["total"] else None
+        )
+        duration_total = stats["samples"]
+        latency_buckets = [stats[key] for key in ("fast", "medium", "slow", "long")]
+        avg_latency = p95_latency = None
+        if duration_total:
+            avg_latency = round(stats["elapsed"] / duration_total, 1)
+            # Same nearest rank as before, fetching only the selected duration.
+            p95_latency = db.scalar(
+                select(ms)
+                .where(attempt_window, duration.is_not(None))
+                .order_by(duration)
+                .offset(math.ceil(0.95 * duration_total) - 1)
+                .limit(1)
+            )
+
         bucket_labels = ("< 100 ms", "100–500 ms", "500 ms–2 s", "> 2 s")
         latency_distribution = [
             LatencyBucket(
@@ -378,49 +426,12 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             for label, count in zip(bucket_labels, latency_buckets, strict=True)
         ]
 
-        total_received = len(events)
-        top_event_types = [
-            EventTypeBreakdown(
-                event_type=event_type,
-                count=count,
-                delivered=type_delivered[event_type],
-                failed=type_failed[event_type],
-                share=round((count / total_received) * 100, 1) if total_received > 0 else 0.0,
-            )
-            for event_type, count in type_totals.most_common(8)
-        ]
-
-        recent_failures_source.sort(key=lambda item: _aware_utc(item.created_at), reverse=True)
-        recent_failures = [
-            RecentFailureItem(
-                id=item.id,
-                event_type=item.event_type,
-                attempts=item.attempts,
-                last_error=item.last_error,
-                created_at=item.created_at,
-            )
-            for item in recent_failures_source[:5]
-        ]
-
         return AnalyticsSummary(
             range=range_key,
             window_start=window_start,
             window_end=window_end,
-            totals=AnalyticsTotals(
-                received=total_received,
-                delivered=status_counts["delivered"],
-                pending=status_counts["pending"],
-                processing=status_counts["processing"],
-                retry_scheduled=status_counts["retry_scheduled"],
-                failed=status_counts["failed"],
-            ),
-            attempt_counts=AnalyticsAttemptCounts(
-                delivered=attempt_counts["delivered"],
-                retry_scheduled=attempt_counts["retry_scheduled"],
-                failed=attempt_counts["failed"],
-                interrupted=attempt_counts["interrupted"],
-                processing=attempt_counts["processing"],
-            ),
+            totals=totals,
+            attempt_counts=attempt_counts,
             delivery_rate=delivery_rate,
             retry_rate=retry_rate,
             avg_latency_ms=avg_latency,

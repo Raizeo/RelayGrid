@@ -329,12 +329,13 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                     .order_by(DeliveryAttempt.attempt_number.desc())
                 ).all()
                 for previous in stale_attempts:
+                    started_at = aware_utc(previous.started_at)
                     previous.status = "interrupted"
                     previous.error = "Worker lease expired before attempt completed"
                     previous.error_code = DeliveryErrorCode.LEASE_EXPIRED
-                    previous.completed_at = effective_now
+                    previous.completed_at = max(effective_now, started_at)
                     previous.duration_ms = max(
-                        0, int((effective_now - aware_utc(previous.started_at)).total_seconds() * 1000)
+                        0, int((effective_now - started_at).total_seconds() * 1000)
                     )
                     interrupted_count += 1
 
@@ -352,6 +353,7 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
             if is_reclaimed:
                 event.error_code = DeliveryErrorCode.LEASE_EXPIRED
             event.processing_started_at = effective_now
+            event.next_attempt_at = None
             attempt = DeliveryAttempt(event_id=event.id, attempt_number=event.attempts, started_at=effective_now)
             db.add(attempt)
             db.flush()
@@ -541,7 +543,8 @@ def send_and_record(
         attempt = db.get(DeliveryAttempt, attempt_id)
         if event is None or attempt is None or attempt.status != "processing":
             return None
-        attempt.completed_at = now
+        completed_at = max(now, aware_utc(attempt.started_at))
+        attempt.completed_at = completed_at
         attempt.response_status = response_status
         attempt.error = error
         attempt.error_code = error_code
@@ -563,6 +566,7 @@ def send_and_record(
             upstream_retry_at = parse_retry_after(retry_after_header, now)
             if upstream_retry_at is not None and upstream_retry_at > retry_at:
                 retry_at = upstream_retry_at
+            retry_at = max(retry_at, completed_at)
             attempt.status = "retry_scheduled"
             attempt.next_retry_at = retry_at
             event.status = "retry_scheduled"

@@ -1,0 +1,130 @@
+name: Contributor Bot
+
+on:
+  issue_comment:
+    types: [created]
+  issues:
+    types: [opened, reopened]
+  pull_request_target:
+    types: [opened, reopened, edited, ready_for_review, closed]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Manual bot operation to run"
+        type: choice
+        required: true
+        default: backfill_claim_guides
+        options:
+          - backfill_claim_guides
+      dry_run:
+        description: "Preview eligible issues without posting comments"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: >-
+    contributor-bot-${{ github.repository }}-${{
+      github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) ||
+      github.event_name == 'workflow_dispatch' && 'backfill-claim-guides' ||
+      format('issue-{0}', github.event.issue.number)
+    }}
+  cancel-in-progress: false
+
+jobs:
+  handle-comment:
+    if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && github.event.comment.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out trusted default branch only
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Process issue comment command
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTRIBUTOR_BOT_MAX_ASSIGNMENTS: ${{ vars.CONTRIBUTOR_BOT_MAX_ASSIGNMENTS }}
+          CONTRIBUTOR_BOT_DRY_RUN: ${{ vars.CONTRIBUTOR_BOT_DRY_RUN }}
+        run: |
+          PYTHONPATH=tools python3 -m contributor_bot.cli \
+            --config .github/contributor-bot.json \
+            --mode issue_comment
+
+  guide-new-issue:
+    if: github.event_name == 'issues' && (github.event.action == 'opened' || github.event.action == 'reopened')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out trusted default branch only
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Post contributor claim instructions
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTRIBUTOR_BOT_DRY_RUN: ${{ vars.CONTRIBUTOR_BOT_DRY_RUN }}
+        run: |
+          PYTHONPATH=tools python3 -m contributor_bot.cli --config .github/contributor-bot.json --mode issue
+
+  backfill-claim-guides:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'backfill_claim_guides'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out trusted default branch only
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Backfill contributor claim instructions on existing open issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTRIBUTOR_BOT_DRY_RUN: ${{ inputs.dry_run && 'true' || vars.CONTRIBUTOR_BOT_DRY_RUN || 'false' }}
+        run: |
+          PYTHONPATH=tools python3 -m contributor_bot.cli \
+            --config .github/contributor-bot.json \
+            --mode backfill_claim_guides
+
+  track-pr:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Security: NEVER check out PR head commit in pull_request_target.
+      - name: Check out trusted default branch only
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Track linked issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTRIBUTOR_BOT_DRY_RUN: ${{ vars.CONTRIBUTOR_BOT_DRY_RUN }}
+        run: |
+          PYTHONPATH=tools python3 -m contributor_bot.cli \
+            --config .github/contributor-bot.json \
+            --mode pull_request
