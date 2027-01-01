@@ -94,3 +94,5 @@ for _status in QUEUE_STATUSES:
 def render_metrics() -> tuple[bytes, str]:
     """Render the current Prometheus metrics payload and content type."""
     return generate_latest(REGISTRY), CONTENT_TYPE_LATEST
+
+STALE_LEASE_REJECTIONS = Counter("relaygrid_stale_lease_writes_rejected_total", "Rejected stale worker ownership checks.", labelnames=("stage",))

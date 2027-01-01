@@ -3,6 +3,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     CheckConstraint,
+    BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -15,7 +17,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import mapped_column
+from sqlalchemy.orm import mapped_column, relationship, synonym
 from sqlalchemy.types import Uuid
 
 from app.db.database import Base
@@ -68,6 +70,8 @@ class Event(Base):
     schema_version = mapped_column(Integer, nullable=True)
     ordering_key = mapped_column(String(255), nullable=True)
     ordering_released_at = mapped_column(DateTime(timezone=True), nullable=True)
+    destination_ids = mapped_column(JSON(none_as_null=True).with_variant(JSONB(none_as_null=True), "postgresql"), nullable=True)
+    lease_generation = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class EventSchemaVersion(Base):
@@ -116,6 +120,87 @@ class DeliveryAttempt(Base):
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_id = mapped_column(Uuid(as_uuid=True), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
     attempt_number = mapped_column(Integer, nullable=False)
+    status = mapped_column(String(30), nullable=False, default="processing")
+    started_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    completed_at = mapped_column(DateTime(timezone=True), nullable=True)
+    response_status = mapped_column(Integer, nullable=True)
+    error = mapped_column(Text, nullable=True)
+    error_code = mapped_column(String(32), nullable=True)
+    duration_ms = mapped_column(Integer, nullable=True)
+    next_retry_at = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_generation = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class Destination(Base):
+    __tablename__ = "destinations"
+    id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name = mapped_column(String(255), nullable=False)
+    url = mapped_column(Text, nullable=False)
+    enabled = mapped_column(Boolean, nullable=False, default=True)
+    created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class OrderingGroup(Base):
+    __tablename__ = "ordering_groups"
+    destination_id = mapped_column(Uuid(as_uuid=True), ForeignKey("destinations.id"), primary_key=True)
+    ordering_key = mapped_column(String(255), primary_key=True)
+    last_position = mapped_column(BigInteger, nullable=False)
+
+
+class DestinationDelivery(Base):
+    __tablename__ = "destination_deliveries"
+    __table_args__ = (
+        UniqueConstraint("event_id", "destination_id"),
+        UniqueConstraint("destination_id", "ordering_key", "ordering_position"),
+        CheckConstraint("(ordering_key IS NULL) = (ordering_position IS NULL)", name="ck_delivery_order_pair"),
+        CheckConstraint("ordering_position IS NULL OR ordering_position > 0", name="ck_delivery_order_positive"),
+        Index("ix_destination_delivery_order", "destination_id", "ordering_key", "ordering_position",
+              postgresql_where=text("status <> 'delivered' AND ordering_released_at IS NULL AND ordering_key IS NOT NULL"),
+              sqlite_where=text("status <> 'delivered' AND ordering_released_at IS NULL AND ordering_key IS NOT NULL")),
+        Index("uq_destination_active_group", "destination_id", "ordering_key", unique=True,
+              postgresql_where=text("status = 'processing' AND ordering_key IS NOT NULL"),
+              sqlite_where=text("status = 'processing' AND ordering_key IS NOT NULL")),
+        Index("ix_destination_delivery_due", "status", "next_attempt_at", "created_at"),
+    )
+    id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id = mapped_column(Uuid(as_uuid=True), ForeignKey("events.id", ondelete="CASCADE"), nullable=False)
+    destination_id = mapped_column(Uuid(as_uuid=True), ForeignKey("destinations.id"), nullable=False)
+    target_url = mapped_column(Text, nullable=False)
+    ordering_key = mapped_column(String(255), nullable=True)
+    ordering_position = mapped_column(BigInteger, nullable=True)
+    ordering_released_at = mapped_column(DateTime(timezone=True), nullable=True)
+    status = mapped_column(String(30), nullable=False, default="pending")
+    attempts = mapped_column(Integer, nullable=False, default=0)
+    lease_generation = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    next_attempt_at = mapped_column(DateTime(timezone=True), nullable=True)
+    processing_started_at = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    delivered_at = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error = mapped_column(Text, nullable=True)
+    error_code = mapped_column(String(32), nullable=True)
+    event = relationship(Event)
+
+    @property
+    def event_type(self):
+        return self.event.event_type
+
+    @property
+    def payload(self):
+        return self.event.payload
+
+    @property
+    def traceparent(self):
+        return self.event.traceparent
+
+
+class DestinationAttempt(Base):
+    __tablename__ = "destination_attempts"
+    __table_args__ = (UniqueConstraint("delivery_id", "attempt_number"),)
+    id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    delivery_id = mapped_column(Uuid(as_uuid=True), ForeignKey("destination_deliveries.id", ondelete="CASCADE"), nullable=False, index=True)
+    event_id = synonym("delivery_id")
+    attempt_number = mapped_column(Integer, nullable=False)
+    lease_generation = mapped_column(Integer, nullable=False, default=0, server_default="0")
     status = mapped_column(String(30), nullable=False, default="processing")
     started_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     completed_at = mapped_column(DateTime(timezone=True), nullable=True)

@@ -15,28 +15,34 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, delete
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("DATABASE_URL", os.getenv("TEST_DATABASE_URL", "sqlite://"))
 
-from app.db.models import Event
+from app.db.models import Event, Destination, DestinationDelivery, DestinationAttempt
 from app.db.migrate import migrate
 from app.worker import main as worker
 
 
 def benchmark(factory, count: int, workers: int, ordered_groups: int) -> float:
     with factory() as db:
-        db.add_all(
-            Event(
-                event_type="benchmark.event",
-                payload={},
-                ordering_key=(f"group-{index % ordered_groups}" if ordered_groups else None),
-            )
-            for index in range(count)
-        )
+        for model in (DestinationAttempt, DestinationDelivery, Event):
+            db.execute(delete(model))
+        destination = Destination(name="benchmark", url="https://8.8.8.8")
+        db.add(destination)
+        db.flush()
+        for index in range(count):
+            event = Event(id=uuid4(), event_type="benchmark.event", payload={}, destination_ids=[str(destination.id)])
+            db.add(event)
+            db.flush()
+            db.add(DestinationDelivery(
+                event_id=event.id, destination_id=destination.id, target_url=destination.url,
+                ordering_key=f"group-{index % ordered_groups}" if ordered_groups else None,
+                ordering_position=index // ordered_groups + 1 if ordered_groups else None,
+            ))
         db.commit()
 
     completed = 0
@@ -48,16 +54,19 @@ def benchmark(factory, count: int, workers: int, ordered_groups: int) -> float:
             with completion_lock:
                 if completed >= count:
                     return
-            claims = worker.claim_events(batch_size=1)
+            claims = worker.claim_events(batch_size=1, work_model=DestinationDelivery, attempt_model=DestinationAttempt)
             if not claims:
                 time.sleep(0.001)
                 continue
-            event_id, _attempt_id = claims[0]
+            event_id, attempt_id = claims[0]
             with factory() as db, db.begin():
-                event = db.get(Event, event_id)
+                event = db.get(DestinationDelivery, event_id)
                 event.status = "delivered"
                 event.delivered_at = worker._db_now(db)
                 event.processing_started_at = None
+                attempt = db.get(DestinationAttempt, attempt_id)
+                attempt.status = "delivered"
+                attempt.completed_at = event.delivered_at
             with completion_lock:
                 completed += 1
 
