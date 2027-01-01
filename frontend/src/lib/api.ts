@@ -230,6 +230,7 @@ export async function listEvents(
   options: {
     limit?: number;
     offset?: number;
+    cursor?: string;
     status?: string;
     eventType?: string;
     q?: string;
@@ -242,6 +243,7 @@ export async function listEvents(
   const params = new URLSearchParams();
   if (options.limit !== undefined) params.set("limit", String(options.limit));
   if (options.offset !== undefined) params.set("offset", String(options.offset));
+  if (options.cursor) params.set("cursor", options.cursor);
   if (options.status) params.set("status", options.status);
   if (options.eventType) params.set("event_type", options.eventType);
   if (options.q?.trim()) params.set("q", options.q.trim());
@@ -274,12 +276,13 @@ export async function listAttempts(id: string, signal?: AbortSignal): Promise<Ap
 }
 
 export async function listAllAttempts(
-  options: { limit?: number; offset?: number; status?: AttemptStatus } = {},
+  options: { limit?: number; offset?: number; cursor?: string; status?: AttemptStatus } = {},
   signal?: AbortSignal,
 ): Promise<ConsoleAttemptPageResponse> {
   const params = new URLSearchParams();
   if (options.limit !== undefined) params.set("limit", String(options.limit));
   if (options.offset !== undefined) params.set("offset", String(options.offset));
+  if (options.cursor) params.set("cursor", options.cursor);
   if (options.status) params.set("status", options.status);
   const query = params.size ? `?${params.toString()}` : "";
   const { data } = await request<ConsoleAttemptPageResponse>(`/v1/attempts${query}`, { signal });
