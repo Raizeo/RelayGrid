@@ -28,6 +28,14 @@ def utcnow() -> datetime:
 class Event(Base):
     __tablename__ = "events"
     __table_args__ = (
+        # The due events of each group, oldest first, for fair claiming.
+        Index(
+            "ix_events_fair_queue",
+            "event_type",
+            "created_at",
+            "id",
+            postgresql_where=text("status = 'pending' OR status = 'retry_scheduled'"),
+        ),
         CheckConstraint(
             "(status = 'pending' AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NULL) "
             "OR (status = 'processing' AND processing_started_at IS NOT NULL AND next_attempt_at IS NULL AND delivered_at IS NULL) "

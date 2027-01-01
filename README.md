@@ -751,6 +751,13 @@ The worker supports bounded concurrent deliveries through
 `WORKER_CONCURRENCY` (default `4`). Each claimed row is locked and committed
 before any outbound network request begins.
 
+A claim first takes back expired leases. The rest of the batch is shared between
+the event types that have due events, oldest first within each, so that a backlog
+of one type does not hold back the others. When there are more types than places
+in a batch, each worker takes them in turn. Event types stand in here until there
+are destinations or tenants. `python benchmarks/claim_fairness.py` compares this
+with first-in, first-out claiming on the server in `TEST_DATABASE_URL`.
+
 ## Delivery Signatures
 
 When `DELIVERY_SIGNING_SECRET` is set, every delivery request, including
