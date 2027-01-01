@@ -363,6 +363,11 @@ constraints locks `events` while PostgreSQL checks the existing rows.
 | `POST` | `/v1/events/{event_id}/replay` | Create a new event using the original type and payload |
 | `GET` | `/v1/audit-logs` | Read security audit entries with bounded pagination and filters |
 
+Event and attempt list cursors are HMAC-signed, bound to their endpoint and
+query filters/sort, and rejected with `422` if tampered, replayed across
+endpoints, or oversized. Both list endpoints accept `include_total=false` to
+skip `SELECT count(*)`; `total` is returned as `null` on those responses.
+
 The audit log records event replay operations in the same transaction as the
 new event. Its read-only endpoint accepts `limit` (1–200), `offset`, `action`,
 `resource_id`, `occurred_after`, and `occurred_before`. Audit metadata is
@@ -607,6 +612,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `DATABASE_HOST` / `DATABASE_PORT` | unset / `5432` | `1..65535` for port | Component DB connection |
 | `DATABASE_USER` / `DATABASE_NAME` | `relaygrid` / `relaygrid` | non-empty | Component DB connection |
 | `RELAYGRID_API_KEY` | unset (no auth) | optional string | API: single-key `X-API-Key` check on `/v1` |
+| `CURSOR_SIGNING_SECRET` | unset (derived from `RELAYGRID_API_KEY`, or ephemeral in auth-disabled dev mode) | optional string | API: HMAC key for pagination cursors |
 | `RELAYGRID_CORS_ORIGINS` | `http://localhost:3000` | comma-separated origins | API browser origins |
 | `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | integer `>= 1024` | API ingestion size limit |
 | `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | `http://` or `https://` URL | Worker single delivery target |

@@ -1,4 +1,3 @@
-import base64
 import hmac
 import json
 import logging
@@ -37,6 +36,11 @@ from app.metrics import (
     render_metrics,
 )
 from app.receiver.console_api import create_console_router
+from app.receiver.cursor import (
+    cursor_http_error,
+    decode_request_cursor,
+    encode_cursor,
+)
 from app.receiver.errors import (
     ErrorEnvelope,
     install_error_openapi_schema,
@@ -314,7 +318,7 @@ def event_response(event: Event) -> EventResponse:
 
 class EventPage(BaseModel):
     items: list[EventResponse]
-    total: int
+    total: int | None
     limit: int
     offset: int
     has_more: bool = False
@@ -591,29 +595,6 @@ def _normalize_event_timestamp(value: datetime | None, field_name: str) -> datet
     return value.astimezone(timezone.utc)
 
 
-def _encode_cursor(payload: dict) -> str:
-    raw = json.dumps(payload, sort_keys=True, default=str).encode()
-    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-
-def _decode_cursor(token: str) -> dict:
-    try:
-        padded = token + "=" * (-len(token) % 4)
-        raw = base64.urlsafe_b64decode(padded.encode())
-        value = json.loads(raw)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
-        ) from exc
-    if not isinstance(value, dict):
-        raise HTTPException(
-            status_code=422,
-            detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
-        )
-    return value
-
-
 @app.get(
     "/v1/events",
     response_model=EventPage,
@@ -629,6 +610,7 @@ def list_events(
     created_before: Annotated[datetime | None, Query()] = None,
     sort: Annotated[Literal["newest", "oldest", "attempts_desc"], Query()] = "newest",
     cursor: Annotated[str | None, Query()] = None,
+    include_total: Annotated[bool, Query()] = True,
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
@@ -652,40 +634,23 @@ def list_events(
         "created_after": created_after.isoformat() if created_after is not None else None,
         "created_before": created_before.isoformat() if created_before is not None else None,
     }
-
-    cursor_payload = None
-    if cursor is not None:
-        cursor_payload = _decode_cursor(cursor)
-        if cursor_payload.get("v") != 1:
-            raise HTTPException(
-                status_code=422,
-                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
-            )
-        if cursor_payload.get("sort") != sort:
-            raise HTTPException(
-                status_code=422,
-                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Cursor does not match sort"}],
-            )
-        cursor_filters = cursor_payload.get("filters")
-        if not isinstance(cursor_filters, dict) or cursor_filters != current_filters:
-            raise HTTPException(
-                status_code=422,
-                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Cursor does not match filters"}],
-            )
-        if not isinstance(cursor_payload.get("last"), dict):
-            raise HTTPException(
-                status_code=422,
-                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
-            )
+    cursor_payload = decode_request_cursor(
+        cursor,
+        endpoint="events",
+        expected_sort=sort,
+        expected_filters=current_filters,
+    )
 
     query = select(Event)
-    count_query = select(func.count()).select_from(Event)
+    count_query = select(func.count()).select_from(Event) if include_total else None
     if status:
         query = query.where(Event.status == status)
-        count_query = count_query.where(Event.status == status)
+        if count_query is not None:
+            count_query = count_query.where(Event.status == status)
     if event_type:
         query = query.where(Event.event_type == event_type)
-        count_query = count_query.where(Event.event_type == event_type)
+        if count_query is not None:
+            count_query = count_query.where(Event.event_type == event_type)
     if q and q.strip():
         escaped = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -695,13 +660,16 @@ def list_events(
             cast(Event.id, String).ilike(pattern, escape="\\"),
         )
         query = query.where(predicate)
-        count_query = count_query.where(predicate)
+        if count_query is not None:
+            count_query = count_query.where(predicate)
     if created_after is not None:
         query = query.where(Event.created_at >= created_after)
-        count_query = count_query.where(Event.created_at >= created_after)
+        if count_query is not None:
+            count_query = count_query.where(Event.created_at >= created_after)
     if created_before is not None:
         query = query.where(Event.created_at <= created_before)
-        count_query = count_query.where(Event.created_at <= created_before)
+        if count_query is not None:
+            count_query = count_query.where(Event.created_at <= created_before)
 
     if cursor_payload is not None:
         last = cursor_payload["last"]
@@ -714,10 +682,7 @@ def list_events(
                 last_created = datetime.fromisoformat(last["created_at"])
                 last_id = UUID(last["id"])
         except (KeyError, ValueError, TypeError) as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
-            ) from exc
+            raise cursor_http_error() from exc
 
         if sort == "newest":
             query = query.where(
@@ -762,13 +727,17 @@ def list_events(
                 "created_at": last_event.created_at.isoformat(),
                 "id": str(last_event.id),
             }
-        next_cursor = _encode_cursor(
-            {"v": 1, "sort": sort, "filters": current_filters, "last": last_payload}
+        next_cursor = encode_cursor(
+            endpoint="events",
+            sort=sort,
+            filters=current_filters,
+            last=last_payload,
         )
 
+    total = (db.scalar(count_query) or 0) if count_query is not None else None
     return EventPage(
         items=[event_response(event) for event in page_rows],
-        total=db.scalar(count_query) or 0,
+        total=total,
         limit=limit,
         offset=offset,
         has_more=has_more,

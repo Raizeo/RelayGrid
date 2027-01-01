@@ -1,15 +1,62 @@
+import base64
+import json
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import httpx
 import pytest
 from fastapi import HTTPException, Response
+from sqlalchemy import event as sa_event
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 
-from app.receiver import main as receiver
 from app.db.models import Event
+from app.receiver import main as receiver
 from app.worker import main as worker
+
+
+def _seed_events(database, count=5):
+    now = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    attempt_counts = [2, 1, 2, 3, 1]
+    with database() as db:
+        events = [
+            Event(
+                event_type="order.created" if index % 2 == 0 else "payment.succeeded",
+                payload={"index": index},
+                status="pending" if index % 2 == 0 else "delivered",
+                attempts=attempt_counts[index % len(attempt_counts)],
+                created_at=now - timedelta(minutes=index),
+                delivered_at=now - timedelta(minutes=index) if index % 2 else None,
+                request_id=f"req-{index}",
+            )
+            for index in range(count)
+        ]
+        db.add_all(events)
+        db.commit()
+        return [str(event.id) for event in events]
+
+
+@contextmanager
+def _capture_statements(database):
+    with database() as db:
+        engine = db.get_bind()
+    statements = []
+
+    def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    sa_event.listen(engine, "before_cursor_execute", before_cursor_execute)
+    try:
+        yield statements
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", before_cursor_execute)
+
+
+def _flip_char(value, index=0):
+    replacement = "A" if value[index] != "A" else "B"
+    return value[:index] + replacement + value[index + 1 :]
 
 
 @pytest.mark.parametrize("request_id", ["a", "Z9._:-" + "a" * 58])
@@ -538,3 +585,225 @@ def test_replay_retry_works_after_the_source_event_was_deleted(client, database)
     retried = replay(client, event_id, "retry")
     assert (retried.status_code, retried.json()["id"]) == (200, replay_id)
     assert replay(client, event_id, "new").status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("sort", "expected_indexes"),
+    [
+        ("newest", [0, 1, 2, 3, 4]),
+        ("oldest", [4, 3, 2, 1, 0]),
+        ("attempts_desc", [3, 0, 2, 1, 4]),
+    ],
+)
+def test_signed_cursor_paginates_events_for_all_sorts(
+    client, database, sort, expected_indexes
+):
+    ids = _seed_events(database)
+
+    collected = []
+    cursor = None
+    pages = 0
+    while True:
+        params = {"limit": 2, "sort": sort}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = client.get("/v1/events", params=params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["total"] == 5
+        collected.extend(item["id"] for item in body["items"])
+        pages += 1
+        if not body["has_more"]:
+            assert body["next_cursor"] is None
+            break
+        assert body["next_cursor"]
+        cursor = body["next_cursor"]
+        assert pages < 10
+
+    assert pages == 3
+    assert collected == [ids[index] for index in expected_indexes]
+
+
+def test_signed_cursor_paginates_events_with_filters_preserved(client, database):
+    ids = _seed_events(database)
+
+    collected = []
+    cursor = None
+    while True:
+        params = {
+            "limit": 1,
+            "sort": "newest",
+            "event_type": "order.created",
+            "status": "pending",
+        }
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = client.get("/v1/events", params=params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["total"] == 3
+        for item in body["items"]:
+            assert item["event_type"] == "order.created"
+            assert item["status"] == "pending"
+        collected.extend(item["id"] for item in body["items"])
+        if not body["has_more"]:
+            break
+        cursor = body["next_cursor"]
+        assert cursor
+
+    assert collected == [ids[0], ids[2], ids[4]]
+
+
+def test_invalid_event_cursors_return_422_error_envelope(client, database):
+    _seed_events(database, 3)
+    first = client.get("/v1/events", params={"limit": 1, "sort": "newest"})
+    assert first.status_code == 200
+    token = first.json()["next_cursor"]
+    assert token
+    payload_part, signature_part = token.split(".")
+    legacy = base64.urlsafe_b64encode(
+        json.dumps(
+            {"v": 1, "sort": "newest", "filters": {}, "last": {}},
+            sort_keys=True,
+        ).encode()
+    ).decode().rstrip("=")
+
+    cases = [
+        (
+            "tampered-payload",
+            {"limit": 1, "sort": "newest", "cursor": _flip_char(payload_part) + "." + signature_part},
+        ),
+        (
+            "tampered-signature",
+            {"limit": 1, "sort": "newest", "cursor": payload_part + "." + _flip_char(signature_part)},
+        ),
+        ("changed-sort", {"limit": 1, "sort": "oldest", "cursor": token}),
+        (
+            "changed-filter",
+            {
+                "limit": 1,
+                "sort": "newest",
+                "event_type": "payment.succeeded",
+                "cursor": token,
+            },
+        ),
+        (
+            "changed-status",
+            {"limit": 1, "sort": "newest", "status": "delivered", "cursor": token},
+        ),
+        ("oversized", {"limit": 1, "sort": "newest", "cursor": "a" * 2049}),
+        ("unsigned", {"limit": 1, "sort": "newest", "cursor": legacy}),
+    ]
+
+    for label, params in cases:
+        response = client.get(
+            "/v1/events",
+            params=params,
+            headers={"X-Request-ID": f"cursor-{label}"},
+        )
+        assert response.status_code == 422, label
+        assert response.headers["X-Request-ID"] == f"cursor-{label}"
+        body = response.json()
+        assert set(body) == {"error"}, label
+        assert body["error"]["code"] == "validation_error", label
+        assert body["error"]["request_id"] == f"cursor-{label}"
+        assert body["error"]["details"][0]["type"] == "value_error"
+        assert body["error"]["details"][0]["loc"] == ["query", "cursor"]
+
+
+def test_events_include_total_false_skips_count_query_and_returns_null(client, database):
+    _seed_events(database, 5)
+
+    with _capture_statements(database) as statements:
+        first = client.get("/v1/events", params={"limit": 2, "include_total": "false"})
+        assert first.status_code == 200
+        body = first.json()
+        assert body["total"] is None
+        assert body["has_more"] is True
+        assert body["next_cursor"]
+        assert len(body["items"]) == 2
+        assert any("from events" in statement.lower() for statement in statements), statements
+        assert not any("count(" in statement.lower() for statement in statements), statements
+
+        statements.clear()
+        second = client.get(
+            "/v1/events",
+            params={
+                "limit": 2,
+                "include_total": "false",
+                "cursor": body["next_cursor"],
+            },
+        )
+        assert second.status_code == 200
+        second_body = second.json()
+        assert second_body["total"] is None
+        assert len(second_body["items"]) == 2
+        assert any("from events" in statement.lower() for statement in statements), statements
+        assert not any("count(" in statement.lower() for statement in statements), statements
+
+        statements.clear()
+        default = client.get("/v1/events", params={"limit": 2})
+        assert default.status_code == 200
+        assert default.json()["total"] == 5
+        assert any("count(" in statement.lower() for statement in statements), statements
+
+
+def test_cursor_key_derives_from_api_key_and_rotation_invalidates_cursors(
+    client, database, monkeypatch
+):
+    _seed_events(database, 3)
+    monkeypatch.delenv("CURSOR_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("RELAYGRID_AUTH_DISABLED", raising=False)
+    monkeypatch.setenv("RELAYGRID_API_KEY", "first-api-key")
+    headers = {"X-API-Key": "first-api-key"}
+
+    page = client.get("/v1/events", params={"limit": 2}, headers=headers)
+    assert page.status_code == 200
+    token = page.json()["next_cursor"]
+    assert token
+    follow = client.get(
+        "/v1/events",
+        params={"limit": 2, "cursor": token},
+        headers=headers,
+    )
+    assert follow.status_code == 200
+    assert len(follow.json()["items"]) == 1
+
+    monkeypatch.setenv("RELAYGRID_API_KEY", "second-api-key")
+    rotated = client.get(
+        "/v1/events",
+        params={"limit": 2, "cursor": token},
+        headers={"X-API-Key": "second-api-key"},
+    )
+    assert rotated.status_code == 422
+    assert rotated.json()["error"]["code"] == "validation_error"
+
+
+def test_cursor_signing_secret_rotation_rejects_old_cursors(
+    client, database, monkeypatch
+):
+    _seed_events(database, 4)
+    monkeypatch.setenv("CURSOR_SIGNING_SECRET", "cursor-secret-one")
+
+    first = client.get("/v1/events", params={"limit": 2})
+    assert first.status_code == 200
+    token = first.json()["next_cursor"]
+    assert token
+    assert client.get("/v1/events", params={"limit": 2, "cursor": token}).status_code == 200
+
+    monkeypatch.setenv("CURSOR_SIGNING_SECRET", "cursor-secret-two")
+    rejected = client.get("/v1/events", params={"limit": 2, "cursor": token})
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "validation_error"
+
+    refreshed = client.get("/v1/events", params={"limit": 2})
+    assert refreshed.status_code == 200
+    refreshed_token = refreshed.json()["next_cursor"]
+    assert refreshed_token and refreshed_token != token
+    assert (
+        client.get(
+            "/v1/events",
+            params={"limit": 2, "cursor": refreshed_token},
+        ).status_code
+        == 200
+    )
