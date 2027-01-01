@@ -63,6 +63,19 @@ class Event(Base):
     schema_version = mapped_column(Integer, nullable=True)
 
 
+class RetryReservation(Base):
+    """A retry let through. It counts against the budget for one window."""
+
+    __tablename__ = "retry_reservations"
+    __table_args__ = (
+        Index("ix_retry_reservations_destination_reserved_at", "destination", "reserved_at"),
+    )
+
+    id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    destination = mapped_column(String(64), nullable=False)
+    reserved_at = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class EventSchemaVersion(Base):
     """Immutable. PostgreSQL rules ignore updates and deletes."""
 

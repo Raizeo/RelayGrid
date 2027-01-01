@@ -19,6 +19,7 @@ from app.db.models import (
     Event,
     EventSchemaActivation,
     EventSchemaVersion,
+    RetryReservation,
 )
 from app.receiver import main as receiver
 from app.receiver import schema_api
@@ -211,7 +212,7 @@ def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres
             {"id": uuid4()},
         )
 
-    assert migrate() == []
+    assert migrate() == ["0008_retry_budget.sql"]
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
         assert versions == migration_versions()
@@ -324,6 +325,24 @@ def test_many_workers_claim_every_event_once(postgres):
     with postgres() as db:
         assert set(db.scalars(select(Event.attempts))) == {1}
         assert db.scalar(select(func.count()).select_from(DeliveryAttempt)) == 60
+
+
+def test_workers_cannot_overspend_the_retry_budget(postgres, monkeypatch):
+    monkeypatch.setattr(worker, "RETRY_BUDGET_MAX", 5)
+    add_events(postgres, 40, status="retry_scheduled", attempts=1, next_attempt_at=datetime.now(timezone.utc))
+    start = Barrier(8)
+
+    def work(_):
+        start.wait(10)
+        return worker.claim_events(batch_size=5)
+
+    with ThreadPoolExecutor(8) as pool:
+        claims = [claim for batch in pool.map(work, range(8)) for claim in batch]
+
+    assert len(claims) == 5
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(RetryReservation)) == 5
+        assert db.scalar(select(func.sum(Event.attempts))) == 45
 
 
 def test_an_expired_lease_is_taken_over_once(postgres, monkeypatch):
@@ -725,7 +744,7 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == ["0007_event_schema_registry.sql", "0008_retry_budget.sql"]
 
     with engine.connect() as connection:
         row = connection.execute(

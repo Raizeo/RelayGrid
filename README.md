@@ -614,6 +614,8 @@ target. Destination registration and fan-out are not implemented yet.
 | `WORKER_POLL_INTERVAL` | `2` | finite number `>= 0.1` | Worker idle poll interval (seconds) |
 | `RETRY_BACKOFF_BASE_SECONDS` | `2` | finite number `>= 0.1` | Worker retry backoff base |
 | `RETRY_BACKOFF_MAX_SECONDS` | `300` | finite number `>= RETRY_BACKOFF_BASE_SECONDS` | Worker retry backoff cap |
+| `RETRY_BUDGET_MAX` | `0` (off) | integer `0..100000` | [Retry budget](#retry-budget): retries per window |
+| `RETRY_BUDGET_WINDOW_SECONDS` | `60` | finite number `1..86400` | Rolling [retry budget](#retry-budget) window |
 | `DB_POOL_SIZE` | `5` | integer `>= 1` | SQLAlchemy pool size |
 | `DB_MAX_OVERFLOW` | `10` | integer `>= 0` | SQLAlchemy pool overflow |
 | `DB_POOL_RECYCLE_SECONDS` | `1800` | integer `>= 0` | SQLAlchemy connection recycle (seconds) |
@@ -746,6 +748,32 @@ or HTTP-date, capped by `RETRY_AFTER_MAX_SECONDS`, default `86400`s) when later
 than the computed backoff. Other non-`2xx` responses are treated as permanent
 failures. A worker crash after the receiver accepted an HTTP request but before
 RelayGrid committed the result can cause a duplicate attempt.
+
+#### Retry budget
+
+With `RETRY_BUDGET_MAX` above `0`, all workers together send at most that many
+retries to the destination in any `RETRY_BUDGET_WINDOW_SECONDS`. It is off by
+default, which leaves claiming as it is.
+
+- A retry is any claim of an event that already has an attempt, including one
+  taken over after an expired lease. First attempts cost nothing.
+- The window rolls: each retry frees its slot one window after it was claimed.
+  A claim counts even if the worker stops before sending. PostgreSQL stores the
+  claims, so a restart does not reset the budget.
+- A retry that finds no budget is not touched. It stays due, keeps its attempt
+  count and history, and the oldest ones go first when budget frees up.
+- `Retry-After` and backoff still decide when a retry becomes due. The budget can
+  only make it later.
+- While first attempts are waiting, retries get at most half of a claim batch,
+  rounded down. With a batch of one (`WORKER_CONCURRENCY=1`) there is no share,
+  and only the budget limits retries.
+- `MAX_DELIVERY_ATTEMPTS` is unchanged. An event with no attempts left is failed
+  without spending budget.
+- RelayGrid has no circuit breaker yet. One should stop claims before they
+  reserve budget, so that an open circuit spends none.
+
+The budget belongs to `DELIVERY_URL` (stored as a SHA-256 digest), so changing the
+URL starts a new one. Workers must use the same two settings.
 
 The worker supports bounded concurrent deliveries through
 `WORKER_CONCURRENCY` (default `4`). Each claimed row is locked and committed
@@ -896,6 +924,8 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | `relaygrid_events_exhausted_total` | Counter | events | — | Events marked `failed` after exhausting delivery attempts during lease recovery |
 | `relaygrid_delivery_duration_seconds` | Histogram | seconds | `outcome` (`delivered`, `retry_scheduled`, `failed`) | Outbound webhook delivery latency |
 | `relaygrid_worker_delivery_errors_total` | Counter | errors | — | Unexpected exceptions raised by worker delivery tasks |
+| `relaygrid_retry_budget_exhausted_total` | Counter | claim passes | — | Claim passes that held back a due retry because the [retry budget](#retry-budget) was spent |
+| `relaygrid_retry_budget_deferred_retries` | Gauge | events | — | Due retries waiting for budget, refreshed with the queue gauges |
 | `relaygrid_queue_events` | Gauge | events | `status` (`pending`, `retry_scheduled`, `processing`, `failed`) | Current queue depth by event state |
 | `relaygrid_queue_oldest_due_age_seconds` | Gauge | seconds | `status` (`pending`, `retry_scheduled`, `processing`, `failed`) | Age of the oldest due pending or scheduled retry event per status; zero when none is due |
 | `relaygrid_expired_leases_count` | Gauge | events | — | Processing events older than `PROCESSING_LEASE_SECONDS` |

@@ -64,6 +64,16 @@ WORKER_DELIVERY_ERRORS_TOTAL = Counter(
     "Total number of unexpected errors while processing worker delivery tasks.",
 )
 
+RETRY_BUDGET_EXHAUSTED_TOTAL = Counter(
+    "relaygrid_retry_budget_exhausted_total",
+    "Claim passes that held back at least one due retry because the retry budget was spent.",
+)
+
+RETRY_BUDGET_DEFERRED_RETRIES = Gauge(
+    "relaygrid_retry_budget_deferred_retries",
+    "Due retries currently waiting for the retry budget to refill.",
+)
+
 QUEUE_EVENTS = Gauge(
     "relaygrid_queue_events",
     "Current number of events in each active or failed delivery queue state.",

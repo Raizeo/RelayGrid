@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import logging
 import json
+import math
 import random
 import signal
 import threading
@@ -16,13 +17,13 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select, text
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
 from app.db.database import SessionLocal
-from app.db.models import DeliveryAttempt, Event
+from app.db.models import DeliveryAttempt, Event, RetryReservation
 from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
@@ -31,6 +32,8 @@ from app.metrics import (
     QUEUE_EVENTS,
     QUEUE_OLDEST_DUE_AGE_SECONDS,
     QUEUE_STATUSES,
+    RETRY_BUDGET_DEFERRED_RETRIES,
+    RETRY_BUDGET_EXHAUSTED_TOTAL,
     WORKER_EVENTS_CLAIMED_TOTAL,
     WORKER_DELIVERY_ERRORS_TOTAL,
     metrics_enabled,
@@ -58,6 +61,10 @@ WORKER_METRICS_HOST = _worker_settings.metrics_host
 WORKER_METRICS_PORT = _worker_settings.metrics_port
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
+RETRY_BUDGET_MAX = _worker_settings.retry_budget_max
+RETRY_BUDGET_WINDOW = _worker_settings.retry_budget_window_seconds
+# Part of each claim batch that retries cannot take while first attempts are waiting.
+FIRST_ATTEMPT_SHARE = 0.5
 EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
 EVENT_RETENTION_BATCH_SIZE = _worker_settings.event_retention_batch_size
 EVENT_RETENTION_INTERVAL_SECONDS = _worker_settings.event_retention_interval_seconds
@@ -159,7 +166,18 @@ def refresh_queue_metrics(*, force: bool = False) -> bool:
                         Event.status == "processing", Event.processing_started_at <= lease_cutoff
                     )
                 ) or 0
+                deferred = 0
+                if RETRY_BUDGET_MAX > 0:
+                    spent = db.scalar(
+                        select(func.count()).select_from(RetryReservation).where(
+                            RetryReservation.destination == destination_key(),
+                            RetryReservation.reserved_at > now - timedelta(seconds=RETRY_BUDGET_WINDOW),
+                        )
+                    )
+                    if spent >= RETRY_BUDGET_MAX:
+                        deferred = db.scalar(select(func.count()).select_from(Event).where(_due(now), _is_retry()))
 
+            RETRY_BUDGET_DEFERRED_RETRIES.set(deferred)
             for status in QUEUE_STATUSES:
                 QUEUE_EVENTS.labels(status=status).set(counts.get(status, 0))
                 oldest = oldest_by_status.get(status)
@@ -202,6 +220,82 @@ def parse_retry_after(header_value: str | None, now: datetime) -> datetime | Non
     return min(target, max_at)
 
 
+def destination_key() -> str:
+    """Names the budget of the delivery target without storing its URL, which may hold secrets."""
+    return hashlib.sha256(DELIVERY_URL.encode("utf-8")).hexdigest()
+
+
+def _due(now: datetime):
+    """Events a worker may claim: due, or held by a worker whose lease expired."""
+    return or_(
+        (Event.status.in_(("pending", "retry_scheduled")))
+        & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= now),
+        (Event.status == "processing")
+        & (Event.processing_started_at <= now - timedelta(seconds=PROCESSING_LEASE)),
+    )
+
+
+def _is_retry():
+    """Claiming such an event sends it again, so it costs budget."""
+    return and_(Event.attempts > 0, Event.attempts < MAX_ATTEMPTS)
+
+
+def _claim_within_budget(db, now: datetime, limit: int) -> tuple[list[Event], bool]:
+    """Lock a batch that stays within the destination's retry budget and reserve its retries.
+
+    Returns the events and whether the budget held back a due retry. Held back events
+    are left as they are, so they cost no attempt and are due again once budget refills.
+    """
+    destination = destination_key()
+    if db.get_bind().dialect.name == "postgresql":
+        # Held until commit, so two workers cannot count the same free budget.
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(current_schema() || :key))"),
+            {"key": f":retry_budget:{destination}"},
+        )
+    own = RetryReservation.destination == destination
+    db.execute(
+        delete(RetryReservation).where(
+            own, RetryReservation.reserved_at <= now - timedelta(seconds=RETRY_BUDGET_WINDOW)
+        )
+    )
+    available = max(0, RETRY_BUDGET_MAX - db.scalar(select(func.count()).select_from(RetryReservation).where(own)))
+
+    def take(count, *conditions):
+        if count <= 0:
+            return []
+        return db.scalars(
+            select(Event)
+            .where(_due(now), *conditions)
+            .order_by(Event.created_at, Event.id)
+            .limit(count)
+            .with_for_update(skip_locked=True)
+        ).all()
+
+    share = min(limit - 1, math.ceil(limit * FIRST_ATTEMPT_SHARE))
+    first = take(share, Event.attempts == 0)
+    retries = take(min(available, limit - len(first)), _is_retry())
+    # Whatever is left goes to work that costs no budget.
+    rest = take(
+        limit - len(first) - len(retries),
+        ~_is_retry(),
+        Event.id.not_in([event.id for event in first]),
+    )
+    db.add_all(RetryReservation(destination=destination, reserved_at=now) for _ in retries)
+
+    held_back = (
+        len(retries) == available
+        and len(first) + len(retries) + len(rest) < limit
+        and db.scalar(
+            select(Event.id)
+            .where(_due(now), _is_retry(), Event.id.not_in([event.id for event in retries]))
+            .limit(1)
+        )
+        is not None
+    )
+    return sorted([*first, *retries, *rest], key=lambda event: aware_utc(event.created_at)), held_back
+
+
 def claim_events(now: datetime | None = None, batch_size: int | None = None) -> list[tuple[UUID, UUID]]:
     """Claim due or lease-expired events and persist an in-flight attempt."""
     claimed: list[tuple[UUID, UUID]] = []
@@ -214,20 +308,17 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     # The queries belong to no event yet, and most of the time they find none.
     with suppress_instrumentation(), SessionLocal() as db, db.begin():
         effective_now = aware_utc(now) if now is not None else _db_now(db)
-        lease_cutoff = effective_now - timedelta(seconds=PROCESSING_LEASE)
-        candidates = db.scalars(
-            select(Event)
-            .where(
-                or_(
-                    (Event.status.in_(("pending", "retry_scheduled")))
-                    & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= effective_now),
-                    (Event.status == "processing") & (Event.processing_started_at <= lease_cutoff),
-                )
-            )
-            .order_by(Event.created_at, Event.id)
-            .limit(batch_size or BATCH_SIZE)
-            .with_for_update(skip_locked=True)
-        ).all()
+        held_back = False
+        if RETRY_BUDGET_MAX > 0:
+            candidates, held_back = _claim_within_budget(db, effective_now, batch_size or BATCH_SIZE)
+        else:
+            candidates = db.scalars(
+                select(Event)
+                .where(_due(effective_now))
+                .order_by(Event.created_at, Event.id)
+                .limit(batch_size or BATCH_SIZE)
+                .with_for_update(skip_locked=True)
+            ).all()
 
         for event in candidates:
             is_reclaimed = event.status == "processing"
@@ -274,6 +365,8 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
             traces.append((event.traceparent, trace_attributes(event)))
 
     if metrics_enabled():
+        if held_back:
+            RETRY_BUDGET_EXHAUSTED_TOTAL.inc()
         if interrupted_count:
             DELIVERY_ATTEMPTS_TOTAL.labels(outcome="interrupted").inc(interrupted_count)
         if exhausted_count:
