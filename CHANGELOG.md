@@ -17,3 +17,4 @@ The project is currently under active development.
 - PostgreSQL tests for the migration, concurrent claims, and idempotency keys.
 - OpenTelemetry traces from the request to every delivery attempt, off by default.
 - Optional HMAC-SHA256 signing of outbound deliveries (`DELIVERY_SIGNING_SECRET`).
+- Local benchmarks for ingestion and delivery, with a mock receiver that can fail on purpose.

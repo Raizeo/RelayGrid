@@ -1,0 +1,549 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RelayGrid benchmark result",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "benchmark": {
+      "enum": [
+        "ingestion",
+        "delivery"
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "started_at": {
+      "type": "string"
+    },
+    "finished_at": {
+      "type": "string"
+    },
+    "environment": {
+      "type": "object",
+      "properties": {
+        "os": {
+          "type": "string"
+        },
+        "architecture": {
+          "type": "string"
+        },
+        "cpu": {
+          "type": "string"
+        },
+        "logical_cpus": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memory_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "python": {
+          "type": "string"
+        },
+        "postgresql": {
+          "type": "object",
+          "properties": {
+            "server_version": {
+              "type": "string"
+            },
+            "shared_buffers": {
+              "type": "string"
+            },
+            "max_connections": {
+              "type": "string"
+            },
+            "synchronous_commit": {
+              "type": "string"
+            },
+            "fsync": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "server_version",
+            "shared_buffers",
+            "max_connections",
+            "synchronous_commit",
+            "fsync"
+          ],
+          "additionalProperties": false
+        },
+        "git_commit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "git_dirty": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "os",
+        "architecture",
+        "cpu",
+        "logical_cpus",
+        "memory_bytes",
+        "python",
+        "postgresql",
+        "git_commit",
+        "git_dirty"
+      ],
+      "additionalProperties": false
+    },
+    "config": {
+      "type": "object"
+    },
+    "results": {
+      "type": "array",
+      "minItems": 1
+    }
+  },
+  "required": [
+    "schema_version",
+    "benchmark",
+    "run_id",
+    "started_at",
+    "finished_at",
+    "environment",
+    "config",
+    "results"
+  ],
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "benchmark": {
+          "const": "ingestion"
+        },
+        "results": {
+          "items": {
+            "$ref": "#/$defs/ingestion"
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "benchmark": {
+          "const": "delivery"
+        },
+        "results": {
+          "items": {
+            "$ref": "#/$defs/delivery"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "latency": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "mean": {
+              "type": "number"
+            },
+            "p50": {
+              "type": "number"
+            },
+            "p95": {
+              "type": "number"
+            },
+            "p99": {
+              "type": "number"
+            },
+            "max": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "count",
+            "mean",
+            "p50",
+            "p95",
+            "p99",
+            "max"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rss": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "peak": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "start",
+        "peak"
+      ],
+      "additionalProperties": false
+    },
+    "pool": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_overflow": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "peak_checked_out": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "checkout_timeouts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "checkout_wait_ms": {
+          "$ref": "#/$defs/latency"
+        }
+      },
+      "required": [
+        "size",
+        "max_overflow",
+        "peak_checked_out",
+        "checkout_timeouts",
+        "checkout_wait_ms"
+      ],
+      "additionalProperties": false
+    },
+    "ingestion": {
+      "type": "object",
+      "properties": {
+        "scenario": {
+          "type": "string"
+        },
+        "offered_rate": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "duration_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "events_per_second": {
+          "type": "number",
+          "minimum": 0
+        },
+        "latency_ms": {
+          "$ref": "#/$defs/latency"
+        },
+        "rss_bytes": {
+          "$ref": "#/$defs/rss"
+        },
+        "mode": {
+          "enum": [
+            "closed-loop",
+            "open-loop"
+          ]
+        },
+        "payload_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "connections": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events_accepted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "errors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "dispatch_lag_ms": {
+          "$ref": "#/$defs/latency"
+        },
+        "db_pool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/pool"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "peak_connections": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "peak_connections"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "scenario",
+        "offered_rate",
+        "duration_seconds",
+        "events_per_second",
+        "latency_ms",
+        "rss_bytes",
+        "mode",
+        "payload_bytes",
+        "connections",
+        "events_accepted",
+        "error_rate",
+        "errors",
+        "dispatch_lag_ms",
+        "db_pool"
+      ],
+      "additionalProperties": false
+    },
+    "delivery": {
+      "type": "object",
+      "properties": {
+        "scenario": {
+          "type": "string"
+        },
+        "offered_rate": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "duration_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "events_per_second": {
+          "type": "number",
+          "minimum": 0
+        },
+        "latency_ms": {
+          "$ref": "#/$defs/latency"
+        },
+        "rss_bytes": {
+          "$ref": "#/$defs/rss"
+        },
+        "load": {
+          "enum": [
+            "backlog",
+            "paced"
+          ]
+        },
+        "worker_concurrency": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "worker_batch_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "events_delivered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events_failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events_unfinished": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events_per_second_first_90_percent": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "db_pool": {
+          "$ref": "#/$defs/pool"
+        },
+        "claim_query_ms": {
+          "type": "object",
+          "properties": {
+            "with_rows": {
+              "$ref": "#/$defs/latency"
+            },
+            "empty": {
+              "$ref": "#/$defs/latency"
+            }
+          },
+          "required": [
+            "with_rows",
+            "empty"
+          ],
+          "additionalProperties": false
+        },
+        "receiver": {
+          "type": "object",
+          "properties": {
+            "requests": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "ok": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "error_503": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rate_limited_429": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "timed_out": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "duplicate_successes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "peak_in_flight": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "requests",
+            "ok",
+            "error_503",
+            "rate_limited_429",
+            "timed_out",
+            "duplicate_successes",
+            "peak_in_flight"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "scenario",
+        "offered_rate",
+        "duration_seconds",
+        "events_per_second",
+        "latency_ms",
+        "rss_bytes",
+        "load",
+        "worker_concurrency",
+        "worker_batch_size",
+        "completed",
+        "events_delivered",
+        "events_failed",
+        "events_unfinished",
+        "attempts",
+        "retries",
+        "events_per_second_first_90_percent",
+        "db_pool",
+        "claim_query_ms",
+        "receiver"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
