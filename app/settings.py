@@ -40,6 +40,8 @@ class ApiSettings:
     api_key: str | None = None
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
+    max_active_queue_depth: int = 0
+    queue_depth_cache_seconds: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -261,6 +263,8 @@ def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
         api_key=api_key,
         cors_origins=_parse_cors_origins(env),
         max_event_payload_bytes=_parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024),
+        max_active_queue_depth=_parse_int(env, "MAX_ACTIVE_QUEUE_DEPTH", 0, min_value=0),
+        queue_depth_cache_seconds=_parse_float(env, "QUEUE_DEPTH_CACHE_SECONDS", 2.0, min_value=0.0),
     )
 
 

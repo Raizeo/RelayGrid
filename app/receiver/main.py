@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -74,6 +75,47 @@ handler.setFormatter(JsonFormatter())
 logging.basicConfig(level=_settings.log_level, handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
 MAX_EVENT_PAYLOAD_BYTES = _settings.api.max_event_payload_bytes
+ACTIVE_QUEUE_STATUSES = ("pending", "retry_scheduled", "processing")
+MAX_ACTIVE_QUEUE_DEPTH = _settings.api.max_active_queue_depth
+QUEUE_DEPTH_CACHE_SECONDS = _settings.api.queue_depth_cache_seconds
+
+
+class _QueueDepthCache:
+    """Thread-safe TTL cache for active queue depth to avoid counting on every POST."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._value: int | None = None
+        self._expires_at: float = 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._value = None
+            self._expires_at = 0.0
+
+    def get(self, db: Session, ttl_seconds: float) -> int:
+        now = time.monotonic()
+        if ttl_seconds > 0 and self._value is not None and now < self._expires_at:
+            return self._value
+        with self._lock:
+            now = time.monotonic()
+            if ttl_seconds > 0 and self._value is not None and now < self._expires_at:
+                return self._value
+            depth = (
+                db.scalar(
+                    select(func.count())
+                    .select_from(Event)
+                    .where(Event.status.in_(ACTIVE_QUEUE_STATUSES))
+                )
+                or 0
+            )
+            self._value = int(depth)
+            self._expires_at = now + ttl_seconds
+            return self._value
+
+
+_queue_depth_cache = _QueueDepthCache()
+
 
 IDEMPOTENCY_KEY_PATTERN = r"[A-Za-z0-9._:-]{1,255}"
 
@@ -368,13 +410,9 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 
 def request_id_for(request: Request) -> str:
-def request_id_for(request: Request) -> str:
     return resolve_request_id(request)
 
 
-def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
-    return (
-        existing.event_type == event_data.event_type
 def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     return (
         existing.event_type == event_data.event_type
@@ -382,7 +420,6 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
         and existing.schema_id == event_data.schema_id
         # A retry that names no version keeps the one the event was accepted with.
         and event_data.schema_version in (None, existing.schema_version)
-    )
     )
 
 
@@ -516,7 +553,8 @@ def create_event(
         response.status_code = 200
         record_ingestion("duplicate")
         logger.info("event_duplicate", extra={"fields": fields})
-        return schema(existing)
+        return event_response(existing)
+
 
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
@@ -527,6 +565,26 @@ def create_event(
         existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
         if existing:
             return reuse(existing)
+    if MAX_ACTIVE_QUEUE_DEPTH > 0:
+        active_depth = _queue_depth_cache.get(db, QUEUE_DEPTH_CACHE_SECONDS)
+        if active_depth >= MAX_ACTIVE_QUEUE_DEPTH:
+            retry_after = str(max(1, int(round(QUEUE_DEPTH_CACHE_SECONDS or 1))))
+            record_ingestion("shed")
+            logger.warning(
+                "event_shed_queue_full",
+                extra={
+                    "fields": {
+                        "request_id": request_id,
+                        "active_queue_depth": active_depth,
+                        "max_active_queue_depth": MAX_ACTIVE_QUEUE_DEPTH,
+                    }
+                },
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Queue is at capacity; retry later",
+                headers={"Retry-After": retry_after, "X-Request-ID": request_id},
+            )
 
     schema_version = None
     if event_data.schema_id is not None:
