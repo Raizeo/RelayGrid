@@ -8,6 +8,7 @@ The project is currently under active development.
 
 ### Added
 - Initial FastAPI webhook ingestion endpoint.
+- Optional retry budget (`RETRY_BUDGET_MAX`, `RETRY_BUDGET_WINDOW_SECONDS`) shared by all workers over a rolling window.
 - Versioned payload schemas with a backward compatibility check, optional validation at ingestion, and the schema version stored on each event.
 - PostgreSQL-backed event persistence.
 - SQLAlchemy database integration.

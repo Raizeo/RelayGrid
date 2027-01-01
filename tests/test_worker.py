@@ -10,7 +10,8 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
-from app.db.models import DeliveryAttempt, Event
+from app.db.models import DeliveryAttempt, Event, RetryReservation
+from app.metrics import RETRY_BUDGET_DEFERRED_RETRIES, RETRY_BUDGET_EXHAUSTED_TOTAL
 from app.worker import main as worker
 
 
@@ -600,3 +601,97 @@ def test_delivery_signs_exact_bytes_only_when_configured(database, monkeypatch, 
     assert signature == "sha256=" + hmac.new(secret.encode(), request.content, hashlib.sha256).hexdigest()
     assert secret not in caplog.text
     assert signature.removeprefix("sha256=") not in caplog.text
+
+
+BUDGET_START = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+
+
+def use_retry_budget(monkeypatch, budget):
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 5)
+    monkeypatch.setattr(worker, "RETRY_BUDGET_MAX", budget)
+    monkeypatch.setattr(worker, "RETRY_BUDGET_WINDOW", 60.0)
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 3600.0)
+
+
+def make_retry(factory, age, **values):
+    values = {"attempts": 1, "next_attempt_at": BUDGET_START, **values}
+    return make_event(factory, status="retry_scheduled", created_at=BUDGET_START - timedelta(hours=age), **values)
+
+
+def claim_at(seconds, batch_size=10):
+    now = BUDGET_START + timedelta(seconds=seconds)
+    return [event_id for event_id, _ in worker.claim_events(now=now, batch_size=batch_size)]
+
+
+def test_retry_budget_window_rolls_and_deferred_retries_keep_their_attempts(database, monkeypatch):
+    use_retry_budget(monkeypatch, 2)
+    first, second, third, fourth = (make_retry(database, age) for age in (4, 3, 2, 1))
+    exhausted = RETRY_BUDGET_EXHAUSTED_TOTAL._value.get()
+
+    assert claim_at(0, batch_size=1) == [first]
+    assert claim_at(30, batch_size=1) == [second]
+    assert claim_at(59) == []
+    assert RETRY_BUDGET_EXHAUSTED_TOTAL._value.get() == exhausted + 1
+    with database() as db:
+        held = db.get(Event, third)
+        assert (held.status, held.attempts) == ("retry_scheduled", 1)
+        assert worker.aware_utc(held.next_attempt_at) == BUDGET_START
+    # Each slot frees one window after it was taken, not all at a fixed boundary.
+    assert claim_at(60) == [third]
+    assert claim_at(89) == []
+    assert claim_at(90) == [fourth]
+
+
+def test_retry_budget_keeps_room_for_first_attempts(database, monkeypatch):
+    use_retry_budget(monkeypatch, 100)
+    retries = [make_retry(database, age) for age in (9, 8, 7, 6, 5, 4)]
+    fresh = [make_event(database, created_at=BUDGET_START - timedelta(minutes=age)) for age in (3, 2, 1)]
+
+    assert claim_at(0, batch_size=4) == retries[:2] + fresh[:2]
+    # With one first attempt left, retries get the rest of the batch.
+    assert claim_at(0, batch_size=4) == retries[2:5] + fresh[2:]
+
+
+def test_spent_retry_budget_blocks_neither_first_attempts_nor_exhaustion(database, monkeypatch):
+    use_retry_budget(monkeypatch, 1)
+    held = [make_retry(database, age) for age in (9, 8, 7)]
+    out_of_attempts = make_event(
+        database,
+        status="processing",
+        attempts=5,
+        created_at=BUDGET_START,
+        processing_started_at=BUDGET_START - timedelta(hours=2),
+    )
+    fresh = [make_event(database, created_at=BUDGET_START) for _ in range(3)]
+
+    assert set(claim_at(0)) == {held[0], *fresh}
+    with database() as db:
+        assert db.get(Event, out_of_attempts).status == "failed"
+
+
+def test_retry_budget_never_shortens_retry_after(database, monkeypatch):
+    use_retry_budget(monkeypatch, 1)
+    later = make_retry(database, 1, next_attempt_at=BUDGET_START + timedelta(seconds=600))
+
+    assert claim_at(599) == []
+    assert claim_at(600) == [later]
+
+
+def test_disabled_retry_budget_reserves_nothing(database, monkeypatch):
+    use_retry_budget(monkeypatch, 0)
+    ids = [make_retry(database, age) for age in (3, 2, 1)]
+
+    assert claim_at(0) == ids
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(RetryReservation)) == 0
+
+
+def test_retries_waiting_for_budget_are_counted(database, monkeypatch):
+    use_retry_budget(monkeypatch, 1)
+    monkeypatch.setattr(worker, "_db_now", lambda _db: BUDGET_START)
+    for age in (3, 2, 1):
+        make_retry(database, age)
+    claim_at(0)
+
+    assert worker.refresh_queue_metrics(force=True)
+    assert RETRY_BUDGET_DEFERRED_RETRIES._value.get() == 2

@@ -36,6 +36,8 @@ def test_defaults_with_database_url():
     assert settings.worker.retry_backoff_base_seconds == 2.0
     assert settings.worker.retry_backoff_max_seconds == 300.0
     assert settings.worker.retry_after_max_seconds == 86_400.0
+    assert settings.worker.retry_budget_max == 0
+    assert settings.worker.retry_budget_window_seconds == 60.0
     assert settings.worker.metrics_host == "127.0.0.1"
     assert settings.worker.metrics_port == 9000
     assert settings.worker.queue_metrics_refresh_seconds == 15.0
@@ -222,6 +224,8 @@ def test_invalid_numeric_types_fail_with_setting_name(key, value):
         ),
         ({"RETRY_BACKOFF_BASE_SECONDS": "0.05"}, "RETRY_BACKOFF_BASE_SECONDS"),
         ({"RETRY_AFTER_MAX_SECONDS": "-1"}, "RETRY_AFTER_MAX_SECONDS"),
+        ({"RETRY_BUDGET_MAX": "-1"}, "RETRY_BUDGET_MAX"),
+        ({"RETRY_BUDGET_WINDOW_SECONDS": "0"}, "RETRY_BUDGET_WINDOW_SECONDS"),
         (
             {"RETRY_BACKOFF_BASE_SECONDS": "10", "RETRY_BACKOFF_MAX_SECONDS": "5"},
             "RETRY_BACKOFF_MAX_SECONDS",
