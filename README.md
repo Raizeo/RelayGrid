@@ -771,10 +771,16 @@ retries and replays, carries:
 
 ```text
 X-RelayGrid-Signature-V1: sha256=<64 lowercase hex characters>
+X-RelayGrid-Timestamp: <Unix seconds, UTC>
+X-RelayGrid-Signature-V2: t=<Unix seconds, UTC>,v1=<64 lowercase hex characters>
 ```
 
-When it is unset or blank, no signature header is sent and deliveries are
-otherwise unchanged. A receiver that expects signatures must reject requests
+V1 signs the body. V2 signs the body and the time that the attempt was sent, so a
+receiver can refuse a captured request that is sent again later. New receivers
+should check V2. V1 is unchanged, so existing receivers keep working.
+
+When the secret is unset or blank, none of these headers are sent and deliveries
+are otherwise unchanged. A receiver that expects signatures must reject requests
 without one.
 
 Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`.
@@ -782,9 +788,12 @@ Restart the worker after changing it.
 
 ### Canonicalization
 
-V1 is HMAC-SHA256, keyed with the UTF-8 bytes of the secret string (do not
-hex-decode it), over the raw request body. The body is compact UTF-8 JSON, but
-receivers must not rely on that: verify the bytes exactly as received, **before**
+Both versions are HMAC-SHA256, keyed with the UTF-8 bytes of the secret string (do
+not hex-decode it). V1 is over the raw request body. V2 is over the timestamp from
+its own header in ASCII, a full stop, and the raw request body. Every attempt gets
+a new timestamp, retries included.
+
+The body is compact UTF-8 JSON, but receivers must not rely on that: verify the bytes exactly as received, **before**
 parsing. Re-serializing parsed JSON can change the bytes and fail verification.
 
 ### Verify a signature
@@ -811,6 +820,53 @@ assert verify(body, header, ["example-secret-not-for-production"])
 assert not verify(body + b" ", header, ["example-secret-not-for-production"])
 ```
 
+### Verify a V2 signature
+
+Take the time from the `t=` that is inside the signature header, check that it is
+close to your own clock, and compare the signature. This one allows five minutes
+either way:
+
+```python
+import hashlib
+import hmac
+import re
+import time
+
+
+def verify_v2(body: bytes, header: str, secret: str, tolerance: int = 300, now=None) -> bool:
+    match = re.fullmatch(r"t=([0-9]{1,12})((?:,v1=[0-9a-f]{64})+)", header)
+    if not match:
+        return False
+    timestamp, signatures = match[1], match[2].split(",v1=")[1:]
+    if abs((time.time() if now is None else now) - int(timestamp)) > tolerance:
+        return False
+    message = timestamp.encode() + b"." + body
+    expected = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+    return any(hmac.compare_digest(expected, signature) for signature in signatures)
+
+
+body = b'{"id":"00000000-0000-0000-0000-000000000001","event_type":"user.created","payload":{"name":"Asha"}}'
+header = "t=1767225600,v1=691cf3fe009d95d2e98d0e571c1059fde2c2a25709aa4d1658068f3fc887f511"
+secret = "example-secret-not-for-production"
+
+assert verify_v2(body, header, secret, now=1767225600 + 300)
+assert not verify_v2(body, header, secret, now=1767225600 + 301)
+assert not verify_v2(body + b" ", header, secret, now=1767225600)
+```
+
+A Python receiver that has this repository at hand can use
+`verify_signature_v2` from `app/delivery/signing.py`. There can be more than one
+`v1=` in the header, and one that matches is enough. Do not trust
+`X-RelayGrid-Timestamp` by itself. It is there for logs and debugging, and only the
+`t=` in the signature header is checked.
+
+To move a receiver from V1 to V2:
+
+1. Update the workers. They then send both versions.
+2. Change the receiver to check V2, and to reject requests that have no V2 header.
+   One that falls back to V1 can still be sent old requests.
+3. Keep the receiver's clock in sync, for example with NTP.
+
 ### Key rotation
 
 The worker signs with one secret at a time. To rotate without rejecting
@@ -823,8 +879,10 @@ deliveries:
 If a secret is compromised, remove it from the receiver immediately and accept
 that requests will fail until both sides use the new one.
 
-A signature does not prevent replay: V1 has no signed timestamp or nonce. Use
-HTTPS, and make processing idempotent using the signed `id` field.
+V1 does not prevent replay, because it has no signed time. V2 limits it to the
+tolerance that the receiver allows, five minutes in the example above. Within that
+time a captured request is still valid, so use HTTPS, and make processing
+idempotent using the signed `id` field.
 
 ## Tracing
 
