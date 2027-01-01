@@ -47,7 +47,7 @@ from app.receiver.schema_api import (
     create_schema_router,
     validate_against_schema,
 )
-from app.settings import get_settings
+from app.settings import API_KEY_ENV, API_KEYS_ENV, SettingsError, get_settings, parse_api_keys
 
 
 class JsonFormatter(logging.Formatter):
@@ -92,25 +92,42 @@ def test_webhook_enabled() -> bool:
     return _env_flag("ENABLE_TEST_WEBHOOK", default=False)
 
 
+def configured_api_keys() -> tuple[str, ...]:
+    """The API keys that authenticate right now, read from the environment."""
+    try:
+        return parse_api_keys(os.environ)
+    except SettingsError as exc:
+        raise RuntimeError(str(exc)) from None
+
+
 def validate_auth_config() -> None:
-    raw_key = os.getenv("RELAYGRID_API_KEY")
-    if raw_key is not None and not raw_key.strip():
-        if raw_key == "" and auth_disabled():
-            return
+    keys = configured_api_keys()
+    if keys:
+        # Only the legacy single key can be blank here: RELAYGRID_API_KEYS
+        # entries are trimmed and rejected when empty.
+        if not keys[0].strip():
+            raise RuntimeError(
+                f"{API_KEY_ENV} cannot be empty or whitespace. "
+                "Set a non-empty key or explicitly set RELAYGRID_AUTH_DISABLED=true for local development."
+            )
+        return
+    if auth_disabled():
+        return
+    if os.getenv(API_KEY_ENV) == "":
         raise RuntimeError(
-            "RELAYGRID_API_KEY cannot be empty or whitespace. "
+            f"{API_KEY_ENV} cannot be empty or whitespace. "
             "Set a non-empty key or explicitly set RELAYGRID_AUTH_DISABLED=true for local development."
         )
-    if not raw_key and not auth_disabled():
-        raise RuntimeError(
-            "RELAYGRID_API_KEY must be set unless RELAYGRID_AUTH_DISABLED=true is explicitly enabled for local development."
-        )
+    raise RuntimeError(
+        f"{API_KEY_ENV} or {API_KEYS_ENV} must be set unless RELAYGRID_AUTH_DISABLED=true "
+        "is explicitly enabled for local development."
+    )
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     validate_auth_config()
-    if auth_disabled() and not os.getenv("RELAYGRID_API_KEY"):
+    if auth_disabled() and not configured_api_keys():
         logger.warning("auth_disabled_local_mode")
     yield
 
@@ -351,15 +368,23 @@ class AttemptResponse(BaseModel):
 
 
 async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
-    expected = os.getenv("RELAYGRID_API_KEY")
-    if expected is not None and expected.strip():
-        if x_api_key is None or not hmac.compare_digest(
-            x_api_key.encode("utf-8"),
-            expected.encode("utf-8"),
-        ):
-            raise HTTPException(status_code=401, detail="Invalid or missing API key")
-        return
-    if auth_disabled() and expected in (None, ""):
+    try:
+        keys = configured_api_keys()
+    except RuntimeError:
+        # Conflicting settings: fail closed. Startup reports the reason.
+        raise HTTPException(status_code=401, detail="Invalid or missing API key") from None
+    usable = [key for key in keys if key.strip()]
+    if usable:
+        provided = (x_api_key or "").encode("utf-8")
+        matched = False
+        # Compare against every key, without stopping at a match, so the time
+        # taken does not reveal which key matched.
+        for key in usable:
+            matched |= hmac.compare_digest(provided, key.encode("utf-8"))
+        if x_api_key is not None and matched:
+            return
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    if auth_disabled() and not keys:
         return
     raise HTTPException(status_code=401, detail="Invalid or missing API key")
 

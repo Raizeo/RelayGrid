@@ -38,6 +38,9 @@ class ApiSettings:
     """HTTP API receiver settings."""
 
     api_key: str | None = None
+    # Every key that currently authenticates, from RELAYGRID_API_KEY or
+    # RELAYGRID_API_KEYS. Never log or return these values.
+    api_keys: tuple[str, ...] = ()
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
 
@@ -250,11 +253,42 @@ def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
     )
 
 
+API_KEY_ENV = "RELAYGRID_API_KEY"
+API_KEYS_ENV = "RELAYGRID_API_KEYS"
+
+
+def parse_api_keys(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Return the configured API keys, from exactly one of the two settings.
+
+    ``RELAYGRID_API_KEY`` is the legacy single key and is used as given.
+    ``RELAYGRID_API_KEYS`` is a comma-separated list for rotation windows;
+    entries are trimmed and must be non-empty and distinct. An empty value for
+    either setting counts as unset. Error messages name the setting only,
+    never a key or how many keys there are.
+    """
+    single = env.get(API_KEY_ENV) or None
+    raw_list = env.get(API_KEYS_ENV)
+    if not raw_list:
+        return (single,) if single is not None else ()
+    if single is not None:
+        raise SettingsError(
+            f"Set {API_KEY_ENV} or {API_KEYS_ENV}, not both. "
+            f"For key rotation, list every active key in {API_KEYS_ENV} and unset {API_KEY_ENV}."
+        )
+    keys = tuple(entry.strip() for entry in raw_list.split(","))
+    if any(not key for key in keys):
+        raise SettingsError(f"{API_KEYS_ENV} must be a comma-separated list with no empty entries")
+    if len(set(keys)) != len(keys):
+        raise SettingsError(f"{API_KEYS_ENV} must not list the same key more than once")
+    return keys
+
+
 def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
-    raw_key = env.get("RELAYGRID_API_KEY")
+    raw_key = env.get(API_KEY_ENV)
     api_key = raw_key if raw_key else None
     return ApiSettings(
         api_key=api_key,
+        api_keys=parse_api_keys(env),
         cors_origins=_parse_cors_origins(env),
         max_event_payload_bytes=_parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024),
     )

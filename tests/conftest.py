@@ -81,6 +81,7 @@ def client(database, monkeypatch):
             yield db
 
     monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.delenv("RELAYGRID_API_KEYS", raising=False)
     monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
     monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
     with TestClient(receiver.app) as test_client:

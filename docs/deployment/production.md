@@ -44,7 +44,8 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
 | Variable | Production Value | Notes |
 | --- | --- | --- |
 | `DATABASE_URL` | Managed PG16 connection string | Never exposed to Vercel/frontend |
-| `RELAYGRID_API_KEY` | Random secret (`openssl rand -hex 32`) | Required; API fails closed at startup if unset/blank |
+| `RELAYGRID_API_KEY` | Random secret (`openssl rand -hex 32`) | Required unless `RELAYGRID_API_KEYS` is set; API fails closed at startup if unset/blank |
+| `RELAYGRID_API_KEYS` | Unset, except while rotating | Comma-separated active keys; set instead of `RELAYGRID_API_KEY`, never together |
 | `RELAYGRID_AUTH_DISABLED` | `false` | **Never** set to `true` in production |
 | `ENABLE_TEST_WEBHOOK` | `false` | Disables dev sink route `POST /webhooks/test` (`404`) |
 | `RELAYGRID_CORS_ORIGINS` | `https://relaygrid-frontend.vercel.app` | Exact HTTPS origins only (comma-separated); never `*` |
@@ -122,7 +123,27 @@ RELAYGRID_API_KEY="<RELAYGRID_API_KEY>" \
    - **Docker Compose:** Check out the previous known-good Git commit/tag and run `docker compose -f infrastructure/production/docker-compose.prod.yml --env-file infrastructure/production/.env.production up -d --build api worker`.
 2. **Database migrations:** Current migrations (`0001_durable_delivery.sql`, `0002_trace_context.sql`) are **additive**, so rolling back the API or worker code does not require dropping columns or tables. Never run destructive rollbacks without a verified `pg_dump` backup.
 3. **Frontend rollback (Vercel):** Open the Vercel project → *Deployments* → choose the previous healthy deployment → **Promote to Production**. If rolling back after changing `NEXT_PUBLIC_RELAYGRID_API_URL`, verify the target deployment's env vars match.
-4. **Secret rotation:** Update `RELAYGRID_API_KEY` on the API service first; active sessions receive `401` immediately until operators re-enter the new key.
+4. **Secret rotation:** See [Rotating the API key](#rotating-the-api-key) to change the key without a window of `401`s.
+
+## Rotating the API key
+
+During a rotation the API accepts more than one key, so clients can move to the
+new key one at a time:
+
+1. Generate the new key (`openssl rand -hex 32`).
+2. On the API service, unset `RELAYGRID_API_KEY` and set
+   `RELAYGRID_API_KEYS=<old-key>,<new-key>`, then restart or redeploy the API.
+   Both keys are now accepted.
+3. Move every client (the console, senders, `verify_production.sh`) to the new
+   key.
+4. Set `RELAYGRID_API_KEYS=<new-key>`, or go back to `RELAYGRID_API_KEY=<new-key>`
+   and unset `RELAYGRID_API_KEYS`, then restart the API. The old key now gets
+   `401`.
+
+Keep the transition window short. The API refuses to start if both variables
+are set, or if the list has an empty entry or the same key twice. Keys never
+appear in logs, error messages or `/v1/system/info`, which reports only
+whether auth is enabled.
 
 ## Local Development
 
