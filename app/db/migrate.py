@@ -56,6 +56,28 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
         adopted.add("0001_durable_delivery.sql")
         if _column_exists(connection, "events", "traceparent") and "0002_trace_context.sql" in available:
             adopted.add("0002_trace_context.sql")
+        if (
+            _column_exists(connection, "events", "error_code")
+            and _column_exists(connection, "delivery_attempts", "error_code")
+            and "0003_delivery_error_codes.sql" in available
+        ):
+            adopted.add("0003_delivery_error_codes.sql")
+
+    has_audit_logs = _table_exists(connection, "audit_logs") and all(
+        _column_exists(connection, "audit_logs", column)
+        for column in (
+            "id",
+            "occurred_at",
+            "action",
+            "resource_type",
+            "resource_id",
+            "actor_id",
+            "request_id",
+            "metadata",
+        )
+    )
+    if has_0001 and has_audit_logs and "0004_security_audit_log.sql" in available:
+        adopted.add("0004_security_audit_log.sql")
 
     if adopted:
         with connection.transaction():

@@ -1,17 +1,19 @@
 """What SQLite cannot show: the migration, and two workers or requests at the same time."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from threading import Barrier, Event as Signal
 from uuid import uuid4
 
 import pytest
 from fastapi import Response
 from sqlalchemy import create_engine, event, func, inspect, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
 from app.db.database import Base
-from app.db.models import DeliveryAttempt, Event
+from app.db.models import AuditLog, DeliveryAttempt, Event
 from app.receiver import main as receiver
 from app.worker import main as worker
 
@@ -49,6 +51,11 @@ def columns(engine, table):
     }
 
 
+def migration_versions():
+    migration_dir = Path(__file__).resolve().parents[1] / "migrations"
+    return sorted(path.name for path in migration_dir.glob("*.sql"))
+
+
 def test_migrated_tables_match_the_models(postgres):
     engine = postgres.kw["bind"]
     for table in Base.metadata.sorted_tables:
@@ -57,6 +64,58 @@ def test_migrated_tables_match_the_models(postgres):
             for column in table.columns
         }
         assert columns(engine, table.name) == expected
+
+
+def test_audit_log_indexes_and_immutability(postgres):
+    engine = postgres.kw["bind"]
+    indexes = {index["name"] for index in inspect(engine).get_indexes("audit_logs")}
+    assert indexes == {"ix_audit_logs_occurred_at_id", "ix_audit_logs_resource"}
+
+    with postgres() as db:
+        original_id = uuid4()
+        replayed_id = uuid4()
+        record = AuditLog(
+            action="event.replayed",
+            resource_type="event",
+            resource_id=str(original_id),
+            request_id="audit-pg-test",
+            audit_metadata={
+                "original_event_id": str(original_id),
+                "replayed_event_id": str(replayed_id),
+            },
+        )
+        db.add(record)
+        db.commit()
+        record_id = record.id
+
+    with engine.begin() as connection:
+        updated = connection.execute(
+            text("UPDATE audit_logs SET resource_id = 'changed' WHERE id = :id"),
+            {"id": record_id},
+        )
+        deleted = connection.execute(
+            text("DELETE FROM audit_logs WHERE id = :id"),
+            {"id": record_id},
+        )
+        stored = connection.execute(
+            text("SELECT resource_id FROM audit_logs WHERE id = :id"), {"id": record_id}
+        ).scalar_one()
+
+    assert updated.rowcount == 0
+    assert deleted.rowcount == 0
+    assert stored == str(original_id)
+
+    with pytest.raises(IntegrityError):
+        with postgres() as db:
+            db.add(
+                AuditLog(
+                    action="event.replayed",
+                    resource_type="event",
+                    resource_id=str(uuid4()),
+                    audit_metadata={"payload": "must-not-be-stored"},
+                )
+            )
+            db.commit()
 
 
 def test_migration_can_run_again(postgres, migrate):
@@ -73,7 +132,7 @@ def test_migration_can_run_again(postgres, migrate):
     with postgres() as db:
         assert set(db.scalars(select(Event.id))) == ids
         versions = db.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == migration_versions()
 
 
 def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
@@ -102,7 +161,7 @@ def test_migration_adopts_existing_schema_without_reapplying(postgres_url, migra
     assert migrate() == []
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == migration_versions()
         assert conn.execute(text("SELECT count(*) FROM events WHERE event_type = 'keep.me'")).scalar_one() == 1
     engine.dispose()
 
@@ -122,7 +181,7 @@ def test_failed_migration_rolls_back_and_is_not_recorded(postgres, migrate, tmp_
     assert "should_roll_back" not in inspect(engine).get_table_names()
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == migration_versions()
 
 
 def test_concurrent_migration_runners_serialize_cleanly(postgres_url, migrate, tmp_path):

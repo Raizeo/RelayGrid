@@ -60,4 +60,5 @@ RelayGrid provides **at-least-once** HTTP delivery:
 
 - Outbound delivery currently targets a single configured `DELIVERY_URL`; persistent multi-destination routing and HMAC signing are tracked in open roadmap issues (#9, #13).
 - Authentication currently uses a single shared `RELAYGRID_API_KEY`; tenant isolation and scoped credentials are tracked in #14.
-- Rate limiting (#10), event retention (#28), and migration version tracking (#30) are planned next steps.
+- Replay operations are recorded in the append-only audit log; destination and credential audit actions can be added when those APIs land.
+- Rate limiting (#10) and event retention (#28) are planned next steps.

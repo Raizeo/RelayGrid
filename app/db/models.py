@@ -1,7 +1,18 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import Uuid
@@ -45,3 +56,27 @@ class DeliveryAttempt(Base):
     error = mapped_column(Text, nullable=True)
     duration_ms = mapped_column(Integer, nullable=True)
     next_retry_at = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('event.replayed', 'destination.created', 'destination.updated', "
+            "'destination.deleted', 'secret.rotated', 'api_key.revoked')",
+            name="ck_audit_logs_action",
+        ),
+        Index("ix_audit_logs_occurred_at_id", text("occurred_at DESC"), "id"),
+        Index("ix_audit_logs_resource", "resource_type", "resource_id"),
+    )
+
+    id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    occurred_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    action = mapped_column(String(64), nullable=False)
+    resource_type = mapped_column(String(64), nullable=False)
+    resource_id = mapped_column(String(255), nullable=False)
+    actor_id = mapped_column(String(255), nullable=True)
+    request_id = mapped_column(String(64), nullable=True)
+    audit_metadata = mapped_column(
+        "metadata", JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict
+    )

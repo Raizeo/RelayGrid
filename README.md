@@ -246,6 +246,14 @@ Returns `202 Accepted` with the newly created `EventResponse`:
 | `GET` | `/v1/events/{event_id}` | Inspect an event and its payload |
 | `GET` | `/v1/events/{event_id}/attempts` | Inspect delivery attempt history |
 | `POST` | `/v1/events/{event_id}/replay` | Create a new event using the original type and payload |
+| `GET` | `/v1/audit-logs` | Read security audit entries with bounded pagination and filters |
+
+The audit log records event replay operations in the same transaction as the
+new event. Its read-only endpoint accepts `limit` (1–200), `offset`, `action`,
+`resource_id`, `occurred_after`, and `occurred_before`. Audit metadata is
+allowlisted and contains event identifiers only; event payloads, credentials,
+secrets, and destination URLs are not copied into the audit record. PostgreSQL
+blocks audit row updates and deletes.
 
 `POST /v1/events` accepts the optional `Idempotency-Key` header. Repeating a
 key returns the original event. Requests return `202 Accepted` when persisted
