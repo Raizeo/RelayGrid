@@ -14,6 +14,89 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  backup-restore:
+    name: PostgreSQL backup and restore smoke
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Configure PostgreSQL 16 client tools
+        run: |
+          client_bin="$RUNNER_TEMP/postgres-client-bin"
+          mkdir -p "$client_bin"
+          for tool in pg_dump pg_restore psql; do
+            cat >"$client_bin/$tool" <<EOF
+          #!/usr/bin/env bash
+          exec docker run -i --rm --network host --user "$(id -u):$(id -g)" -e PGPASSWORD \
+            -v /tmp:/tmp postgres:16-alpine "$tool" "\$@"
+          EOF
+            chmod +x "$client_bin/$tool"
+          done
+          echo "$client_bin" >> "$GITHUB_PATH"
+      - name: Install application dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Create isolated source and restore databases
+        env:
+          PGPASSWORD: test
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres \
+            -c 'CREATE DATABASE arealis_backup_source'
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres \
+            -c 'CREATE DATABASE arealis_backup_target'
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres \
+            -c 'CREATE DATABASE arealis_empty_source'
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres \
+            -c 'CREATE DATABASE arealis_empty_target'
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d postgres \
+            -c 'CREATE DATABASE arealis_partial_target'
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arealis_partial_target \
+            -c 'CREATE TABLE preserve_me (id integer PRIMARY KEY)'
+      - name: Verify populated backup, restore, migration, and API read
+        env:
+          DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/arealis_backup_source
+          RESTORE_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/arealis_backup_target
+        run: bash scripts/verify_backup_restore.sh
+      - name: Verify empty-data backup and restore
+        env:
+          DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/arealis_empty_source
+          RESTORE_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/arealis_empty_target
+          BACKUP_RESTORE_SEED_EVENTS: "false"
+          API_PORT: "8124"
+        run: bash scripts/verify_backup_restore.sh
+      - name: Refuse a partial restore target without deleting data
+        env:
+          PGPASSWORD: test
+          DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/arealis_empty_source
+          RESTORE_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/arealis_partial_target
+          BACKUP_RESTORE_SEED_EVENTS: "false"
+          API_PORT: "8125"
+        run: |
+          if bash scripts/verify_backup_restore.sh; then
+            echo "Expected the non-empty restore target to be rejected."
+            exit 1
+          fi
+          psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d arealis_partial_target \
+            -c 'SELECT 1 FROM preserve_me LIMIT 1'
+
   backend:
     name: Backend (Ruff and pytest)
     runs-on: ubuntu-latest

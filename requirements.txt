@@ -1,6 +1,7 @@
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
+attrs==26.2.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
 click==8.5.1
@@ -11,6 +12,8 @@ h11==0.16.0
 httpcore==1.0.9
 httpx==0.29.0
 idna==3.22
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
 opentelemetry-api==1.46.2
 opentelemetry-exporter-http-transport==0.67b2
 opentelemetry-exporter-otlp-common==0.67b2
@@ -31,7 +34,9 @@ psycopg-binary==3.3.11
 pydantic==2.14.4
 pydantic_core==2.50.5
 python-dotenv==1.2.5
+referencing==0.37.0
 requests==2.34.2
+rpds-py==2026.12.2
 SQLAlchemy==2.1.10
 starlette==1.11.2
 typing-inspection==0.4.5

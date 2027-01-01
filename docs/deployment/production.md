@@ -34,6 +34,9 @@ Other Docker-capable PaaS hosts (Fly.io, Railway) work identically using the roo
 
 RelayGrid automatically normalizes PaaS `postgres://` and `postgresql://` connection strings to `postgresql+psycopg://` for SQLAlchemy 2 + `psycopg` v3.
 
+For PostgreSQL dump/restore verification, disposable database setup, and
+point-in-time recovery guidance, see the [backup and restore runbook](backup-restore.md).
+
 ## Environment Variable Matrix
 
 ### Backend API (`relaygrid-api`)

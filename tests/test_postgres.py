@@ -13,8 +13,15 @@ from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
 from app.db.database import Base
-from app.db.models import AuditLog, DeliveryAttempt, Event
+from app.db.models import (
+    AuditLog,
+    DeliveryAttempt,
+    Event,
+    EventSchemaActivation,
+    EventSchemaVersion,
+)
 from app.receiver import main as receiver
+from app.receiver import schema_api
 from app.worker import main as worker
 
 pytestmark = pytest.mark.postgres
@@ -132,8 +139,8 @@ def test_migration_can_run_again(postgres, migrate):
     with postgres() as db:
         assert set(db.scalars(select(Event.id))) == ids
         versions = db.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
+        
         assert versions == migration_versions()
-
 
 def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
     first = tmp_path / "0001_durable_delivery.sql"
@@ -147,7 +154,53 @@ def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_pat
     assert migrate(migration_dir=tmp_path) == []
 
 
-def test_migration_adopts_existing_schema_without_reapplying(postgres_url, migrate):
+def test_error_code_migration_preserves_legacy_events_and_attempts(postgres_url, migrate, tmp_path):
+    from pathlib import Path
+    from shutil import copyfile
+
+    repository_migrations = Path(__file__).resolve().parents[1] / "migrations"
+    baseline_dir = tmp_path / "baseline"
+    baseline_dir.mkdir()
+    for name in ("0001_durable_delivery.sql", "0002_trace_context.sql"):
+        copyfile(repository_migrations / name, baseline_dir / name)
+    assert migrate(migration_dir=baseline_dir) == [
+        "0001_durable_delivery.sql",
+        "0002_trace_context.sql",
+    ]
+
+    event_id, attempt_id = uuid4(), uuid4()
+    engine = create_engine(postgres_url)
+    with engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO events (id, event_type, payload) VALUES (:id, 'legacy', '{\"n\": 1}')"),
+            {"id": event_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO delivery_attempts (id, event_id, attempt_number, status, started_at) "
+                "VALUES (:id, :event_id, 1, 'failed', now())"
+            ),
+            {"id": attempt_id, "event_id": event_id},
+        )
+
+    error_code_dir = tmp_path / "error-code"
+    error_code_dir.mkdir()
+    copyfile(
+        repository_migrations / "0003_delivery_error_codes.sql",
+        error_code_dir / "0003_delivery_error_codes.sql",
+    )
+    assert migrate(migration_dir=error_code_dir) == ["0003_delivery_error_codes.sql"]
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT error_code FROM events WHERE id = :id"), {"id": event_id}
+        ).scalar_one() is None
+        assert connection.execute(
+            text("SELECT error_code FROM delivery_attempts WHERE id = :id"), {"id": attempt_id}
+        ).scalar_one() is None
+    engine.dispose()
+
+
+def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres_url, migrate):
     # First install schema normally, then simulate a pre-tracking database by dropping schema_migrations.
     migrate()
     engine = create_engine(postgres_url)
@@ -158,11 +211,12 @@ def test_migration_adopts_existing_schema_without_reapplying(postgres_url, migra
             {"id": uuid4()},
         )
 
-    assert migrate() == []
+    assert migrate() == ["0003_delivery_error_codes.sql"]
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
         assert versions == migration_versions()
         assert conn.execute(text("SELECT count(*) FROM events WHERE event_type = 'keep.me'")).scalar_one() == 1
+        assert conn.execute(text("SELECT error_code FROM events WHERE event_type = 'keep.me'")).scalar_one() is None
     engine.dispose()
 
 
@@ -220,6 +274,10 @@ def test_migration_keeps_events_of_the_original_table(postgres_url, migrate, mon
 
     monkeypatch.setattr(worker, "SessionLocal", sessionmaker(bind=engine))
     assert {event_id for event_id, _ in worker.claim_events()} == {waiting, stuck}
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT error_code FROM events WHERE id = :event_id"), {"event_id": waiting}
+        ).scalar_one() is None
     engine.dispose()
 
 
@@ -529,3 +587,77 @@ def test_small_event_type_claim_rounds_with_several_workers(postgres, monkeypatc
     assert len(ordered) == 40
     assert ordered[int(0.95 * len(ordered)) - 1] <= 19  # p95 claim round
     assert ordered[-1] <= 20
+
+
+def test_concurrent_schema_versions_and_activations(postgres):
+    def create(n):
+        with postgres() as db:
+            body = schema_api.SchemaCreate(schema_id="order", document={"title": str(n)})
+            return routes["create_version"](body, db).version
+
+    def activate(version):
+        with postgres() as db:
+            routes["activate_version"]("order", version, db)
+
+    routes = {
+        route.name: route.endpoint
+        for route in schema_api.create_schema_router(receiver.require_api_key).routes
+    }
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert sorted(pool.map(create, range(16))) == list(range(1, 17))
+        # Each version twice, so that two writers also race to activate the same one.
+        list(pool.map(activate, [*range(1, 17), *range(1, 17)]))
+
+    with postgres() as db:
+        sequences = db.scalars(select(EventSchemaActivation.sequence)).all()
+        assert len(sequences) == len(set(sequences)) == 16
+        listed = routes["list_versions"]("order", 50, 0, db)
+    assert [item.status for item in listed.items].count("active") == 1
+    assert [item.status for item in listed.items].count("superseded") == 15
+
+
+def test_schema_versions_cannot_be_changed_or_deleted(postgres):
+    with postgres() as db:
+        db.add(EventSchemaVersion(schema_id="order", version=1, document={"type": "object"}))
+        db.commit()
+
+    engine = postgres.kw["bind"]
+    with engine.begin() as connection:
+        updated = connection.execute(
+            text("""UPDATE event_schema_versions SET document = '{}'::jsonb""")
+        )
+        deleted = connection.execute(text("DELETE FROM event_schema_versions"))
+    assert (updated.rowcount, deleted.rowcount) == (0, 0)
+    with postgres() as db:
+        assert db.get(EventSchemaVersion, ("order", 1)).document == {"type": "object"}
+
+    # An event cannot name a version that does not exist, or only half of one.
+    for identity in ({"schema_id": "order", "schema_version": 2}, {"schema_id": "order"}):
+        with pytest.raises(IntegrityError):
+            add_events(postgres, 1, **identity)
+
+
+def test_migration_adds_the_registry_to_a_database_with_events(
+    postgres_url, migrate, tmp_path
+):
+    migration_dir = Path(__file__).resolve().parents[1] / "migrations"
+    for path in migration_dir.glob("*.sql"):
+        if path.name < "0007":
+            (tmp_path / path.name).write_text(path.read_text())
+    migrate(migration_dir=tmp_path)
+    engine = create_engine(postgres_url)
+    insert = text(
+        "INSERT INTO events (id, event_type, payload, status, attempts, created_at) "
+        "VALUES (gen_random_uuid(), 'old.event', '{}', 'delivered', 1, now())"
+    )
+    with engine.begin() as connection:
+        connection.execute(insert)
+
+    assert migrate() == ["0007_event_schema_registry.sql"]
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT schema_id, schema_version FROM events")
+        ).one()
+    engine.dispose()
+    assert tuple(row) == (None, None)

@@ -48,13 +48,15 @@ export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
   readonly requestId?: string;
+  readonly code?: string;
 
-  constructor(status: number, detail: string, requestId?: string) {
+  constructor(status: number, detail: string, requestId?: string, code?: string) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
     this.requestId = requestId;
+    this.code = code;
   }
 }
 
@@ -88,18 +90,40 @@ export function setSessionApiKey(key: string): void {
   inMemoryApiKey = key;
 }
 
-function parseErrorDetail(body: unknown, fallback: string): string {
+function parseErrorResponse(
+  body: unknown,
+  fallback: string,
+): { detail: string; code?: string; requestId?: string } {
+  if (body && typeof body === "object" && "error" in body) {
+    const err = (body as { error: unknown }).error;
+    if (err && typeof err === "object") {
+      const record = err as Record<string, unknown>;
+      const code = typeof record.code === "string" ? record.code : undefined;
+      const requestId = typeof record.request_id === "string" ? record.request_id : undefined;
+      const details = record.details;
+      if (Array.isArray(details) && details.length > 0) {
+        const first = details[0];
+        if (first && typeof first === "object" && "msg" in first) {
+          return { detail: String((first as { msg: unknown }).msg), code, requestId };
+        }
+      }
+      if (typeof record.message === "string" && record.message.trim()) {
+        return { detail: record.message, code, requestId };
+      }
+      return { detail: fallback, code, requestId };
+    }
+  }
   if (body && typeof body === "object" && "detail" in body) {
     const detail = (body as { detail: unknown }).detail;
-    if (typeof detail === "string") return detail;
+    if (typeof detail === "string") return { detail };
     if (Array.isArray(detail) && detail.length > 0) {
       const first = detail[0];
       if (first && typeof first === "object" && "msg" in first) {
-        return String((first as { msg: unknown }).msg);
+        return { detail: String((first as { msg: unknown }).msg) };
       }
     }
   }
-  return fallback;
+  return { detail: fallback };
 }
 
 async function request<T>(
@@ -160,7 +184,13 @@ async function request<T>(
         : response.status === 503
           ? "RelayGrid API is reachable, but the database or schema is not ready. Run python -m app.db.migrate and verify PostgreSQL."
           : `RelayGrid API returned HTTP ${response.status}`;
-    throw new ApiError(response.status, parseErrorDetail(parsed, fallback), requestId);
+    const parsedError = parseErrorResponse(parsed, fallback);
+    throw new ApiError(
+      response.status,
+      parsedError.detail,
+      requestId ?? parsedError.requestId,
+      parsedError.code,
+    );
   }
 
   return { data: parsed as T, status: response.status, requestId };

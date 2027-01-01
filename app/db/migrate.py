@@ -83,6 +83,15 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
     if has_0001 and has_fair_index[0] and "0006_fair_claim_index.sql" in available:
         adopted.add("0006_fair_claim_index.sql")
 
+    if (
+        has_0001
+        and _table_exists(connection, "event_schema_versions")
+        and _table_exists(connection, "event_schema_activations")
+        and _column_exists(connection, "events", "schema_version")
+        and "0007_event_schema_registry.sql" in available
+    ):
+        adopted.add("0007_event_schema_registry.sql")
+
     if adopted:
         with connection.transaction():
             for version in sorted(adopted):

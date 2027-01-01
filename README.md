@@ -138,6 +138,7 @@ First request returns `202 Accepted` with header `X-Request-ID: req-001`:
   "delivered_at": null,
   "next_attempt_at": null,
   "last_error": null,
+  "error_code": null,
   "request_id": "req-001"
 }
 ```
@@ -183,6 +184,7 @@ Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_
     "completed_at": "2026-12-29T05:00:01.142000Z",
     "response_status": 200,
     "error": null,
+    "error_code": null,
     "duration_ms": 142,
     "next_retry_at": null
   }
@@ -220,22 +222,117 @@ Returns `202 Accepted` with the newly created `EventResponse`:
 
 #### Common error responses
 
+All API error responses use a standardized envelope with `error.code`, `error.message`, `error.request_id` (matching `X-Request-ID`), and optional sanitized `error.details` for validation errors:
+
 - **`401 Unauthorized`** — missing or invalid `X-API-Key` when `RELAYGRID_API_KEY` is set:
   ```json
-  { "detail": "Invalid or missing API key" }
+  {
+    "error": {
+      "code": "unauthorized",
+      "message": "Invalid or missing API key",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`422 Unprocessable Entity`** — invalid `Idempotency-Key` format:
   ```json
-  { "detail": "Invalid Idempotency-Key" }
+  {
+    "error": {
+      "code": "validation_error",
+      "message": "Invalid Idempotency-Key",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`404 Not Found`** — unknown `event_id` on inspection, attempts, or replay:
   ```json
-  { "detail": "Event not found" }
+  {
+    "error": {
+      "code": "not_found",
+      "message": "Event not found",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`413 Payload Too Large`** — serialized payload exceeds `MAX_EVENT_PAYLOAD_BYTES`:
   ```json
-  { "detail": "Event payload exceeds configured size limit" }
+  {
+    "error": {
+      "code": "payload_too_large",
+      "message": "Event payload exceeds configured size limit",
+      "request_id": "req-001"
+    }
+  }
   ```
+
+### Payload schemas
+
+A producer can ask for its payload to be checked against a registered schema.
+Events sent without `schema_id` are not validated.
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/v1/schemas` | Add the next version of a schema: `{"schema_id": "...", "document": {...}}` |
+| `GET` | `/v1/schemas?schema_id=...&limit=50&offset=0` | List versions with their status |
+| `POST` | `/v1/schemas/{schema_id}/versions/{version}/activate` | Make a version the active one |
+
+These endpoints use the same `X-API-Key` check as the other `/v1` endpoints, so
+the key that sends events can also manage schemas. A `schema_id` is 1-255
+characters from `A-Z a-z 0-9 . _ : -`.
+
+A new version is a `draft`. Activating it makes it `active` and the previous one
+`superseded`. Send `schema_id` with `POST /v1/events` to use the active version,
+or add `schema_version` to pin an active or superseded one. The event stores
+both, and event responses return them. Activation, replay and idempotent retries
+never change or revalidate what an accepted event recorded. A retry with an
+`Idempotency-Key` must name the same `schema_id`.
+
+A schema that cannot be used or a payload that fails it returns `422` with code
+`validation_error`, and nothing is stored. Each entry in `error.details` has one
+of these `type` values:
+
+| `type` | Meaning |
+|---|---|
+| `schema_id_required` | `schema_version` was sent without `schema_id` |
+| `schema_not_found` | No schema has this `schema_id` |
+| `schema_no_active_version` | No version was named and none is active |
+| `schema_version_not_found` | The named version does not exist |
+| `schema_version_inactive` | The named version was never activated |
+| `schema.<keyword>` | The payload breaks this rule, at the path in `loc` |
+
+Errors give the path and the rule, not the submitted value. At most 20 payload
+errors are returned. A path can contain property names from the payload.
+
+#### Supported documents
+
+Documents are a subset of JSON Schema draft 2020-12: `type`, `enum`,
+`properties`, `required`, `additionalProperties`, `items`, `minimum`,
+`maximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `title`,
+`description` and `$schema`. Other keywords, including `$ref`, `pattern` and
+`anyOf`, are refused. A document is limited to 64 KiB and 20 levels of nested
+objects and arrays.
+
+#### Compatibility and versions
+
+Versions are immutable. A new version must accept every payload that the latest
+version accepted, whether or not that one was activated. Otherwise
+`POST /v1/schemas` returns `409` and lists the breaking changes. Examples of
+breaking changes: a newly required property, a narrower `type` or `enum`, a
+tighter limit, or setting `additionalProperties` to `false`. To make such a
+change, register a new `schema_id`.
+
+An object without `additionalProperties: false` already accepts any value under
+any other name, so describing a new property there narrows it and is refused.
+Close the object in version 1 if you plan to add optional properties.
+
+The check compares keywords and can refuse a change that is in fact safe.
+Activating an older version again is allowed, although it can reject payloads
+that a newer version accepted.
+
+Migration `0007_event_schema_registry.sql` adds the registry tables and two
+nullable columns on `events`. Existing events keep both empty. Run
+`python -m app.db.migrate` before starting the new version. Adding the
+constraints locks `events` while PostgreSQL checks the existing rows.
 
 ### Event inspection and replay
 
@@ -329,7 +426,11 @@ contents. A malformed key is rejected with `422` and:
 
 ```json
 {
-  "detail": "Invalid Idempotency-Key"
+  "error": {
+    "code": "validation_error",
+    "message": "Invalid Idempotency-Key",
+    "request_id": "checkout-req-1"
+  }
 }
 ```
 
@@ -340,28 +441,36 @@ When `RELAYGRID_API_KEY` is set, a missing or wrong `X-API-Key` returns
 
 ```json
 {
-  "detail": "Invalid or missing API key"
+  "error": {
+    "code": "unauthorized",
+    "message": "Invalid or missing API key",
+    "request_id": "checkout-req-1"
+  }
 }
 ```
 
 A body that fails validation, for example a missing `payload`, returns
-`422` with FastAPI's field-level detail:
+`422` with sanitized field-level `details` (raw submitted values are never echoed):
 
 ```json
 {
-  "detail": [
-    {
-      "type": "missing",
-      "loc": ["body", "payload"],
-      "msg": "Field required",
-      "input": {"event_type": "payment.succeeded"}
-    }
-  ]
+  "error": {
+    "code": "validation_error",
+    "message": "Request validation failed",
+    "request_id": "checkout-req-1",
+    "details": [
+      {
+        "loc": ["body", "payload"],
+        "msg": "Field required",
+        "type": "missing"
+      }
+    ]
+  }
 }
 ```
 
 An event payload larger than `MAX_EVENT_PAYLOAD_BYTES` returns `413` with
-`{"detail": "Event payload exceeds configured size limit"}`.
+`code: "payload_too_large"` and `message: "Event payload exceeds configured size limit"`.
 
 #### Inspect an event and its attempts
 
@@ -372,8 +481,15 @@ curl http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6/attemp
 
 `GET /v1/events/{event_id}` returns `200` with the same event shape as
 creation, reflecting the current `status`, `attempts`, `delivered_at`,
-`next_attempt_at` and `last_error`. An unknown id returns `404` with
-`{"detail": "Event not found"}`.
+`next_attempt_at`, `last_error`, and nullable `error_code`. Error codes come
+from a fixed set of HTTP and transport categories, so they can be aggregated
+without including destination details. The bounded values are `http_3xx_redirect`,
+`http_408_timeout`, `http_425_too_early`, `http_429_rate_limited`,
+`http_4xx_client`, `http_5xx_server`, `connect_timeout`, `read_timeout`,
+`connect_error`, `dns_error`, `tls_error`, `network_error`, `lease_expired`,
+and `max_attempts_exhausted`. Write and connection-pool timeouts map to
+`network_error`. An unknown ID returns `404` with
+`error.code = "not_found"` and `error.message = "Event not found"`.
 
 `GET /v1/events/{event_id}/attempts` returns `200` with a JSON array of
 delivery attempts in attempt order (an empty array before the first
@@ -389,6 +505,7 @@ attempt), for example after one failed delivery that will be retried:
     "completed_at": "2026-12-29T03:00:06Z",
     "response_status": 503,
     "error": "Destination returned HTTP 503",
+    "error_code": "http_5xx_server",
     "duration_ms": 812,
     "next_retry_at": "2026-12-29T03:01:06Z"
   }
@@ -410,7 +527,7 @@ original `event_type` and `payload`, `status` `pending`, `attempts` `0`,
 and a fresh `request_id` (also returned in the `X-Request-ID` header). The
 new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
-`{"detail": "Event not found"}`.
+`error.code = "not_found"` and `error.message = "Event not found"`.
 
 ## Local development
 
@@ -443,6 +560,7 @@ target. Destination registration and fan-out are not implemented yet.
 |---|---|---|---|
 | `POSTGRES_PASSWORD` | (set in `.env`) | non-empty | Compose PostgreSQL/API/worker |
 | `DATABASE_URL` | local PostgreSQL URL in `.env.example` | required unless `DATABASE_HOST` + `DATABASE_PASSWORD` are set | Local API/worker processes |
+| `DELIVERY_SIGNING_SECRET` | unset (unsigned) | optional string | Worker [delivery signing](#delivery-signatures) |
 | `DATABASE_HOST` / `DATABASE_PORT` | unset / `5432` | `1..65535` for port | Component DB connection |
 | `DATABASE_USER` / `DATABASE_NAME` | `relaygrid` / `relaygrid` | non-empty | Component DB connection |
 | `RELAYGRID_API_KEY` | unset (no auth) | optional string | API: single-key `X-API-Key` check on `/v1` |
@@ -606,6 +724,68 @@ of one type does not hold back the others. When there are more types than places
 in a batch, each worker takes them in turn. Event types stand in here until there
 are destinations or tenants. `python benchmarks/claim_fairness.py` compares this
 with first-in, first-out claiming on the server in `TEST_DATABASE_URL`.
+
+## Delivery Signatures
+
+When `DELIVERY_SIGNING_SECRET` is set, every delivery request, including
+retries and replays, carries:
+
+```text
+X-RelayGrid-Signature-V1: sha256=<64 lowercase hex characters>
+```
+
+When it is unset or blank, no signature header is sent and deliveries are
+otherwise unchanged. A receiver that expects signatures must reject requests
+without one.
+
+Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`.
+Restart the worker after changing it.
+
+### Canonicalization
+
+V1 is HMAC-SHA256, keyed with the UTF-8 bytes of the secret string (do not
+hex-decode it), over the raw request body. The body is compact UTF-8 JSON, but
+receivers must not rely on that: verify the bytes exactly as received, **before**
+parsing. Re-serializing parsed JSON can change the bytes and fail verification.
+
+### Verify a signature
+
+```python
+import hashlib
+import hmac
+
+
+def verify(body: bytes, header: str, secrets: list[str]) -> bool:
+    return any(
+        hmac.compare_digest(
+            ("sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()).encode(),
+            header.encode(),
+        )
+        for secret in secrets
+    )
+
+
+body = b'{"id":"00000000-0000-0000-0000-000000000001","event_type":"user.created","payload":{"name":"Asha"}}'
+header = "sha256=2dbd00e7210f1d4ca52f1f797b69fa4ae5cf620e5d27b7f0f2179dfd2b2deab3"
+
+assert verify(body, header, ["example-secret-not-for-production"])
+assert not verify(body + b" ", header, ["example-secret-not-for-production"])
+```
+
+### Key rotation
+
+The worker signs with one secret at a time. To rotate without rejecting
+deliveries:
+
+1. Configure the receiver to accept both the old and the new secret.
+2. Change `DELIVERY_SIGNING_SECRET` and restart all workers.
+3. Once no worker uses the old secret, remove it from the receiver.
+
+If a secret is compromised, remove it from the receiver immediately and accept
+that requests will fail until both sides use the new one.
+
+A signature does not prevent replay: V1 has no signed timestamp or nonce. Use
+HTTPS, and make processing idempotent using the signed `id` field.
 
 ## Tracing
 

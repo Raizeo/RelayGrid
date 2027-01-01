@@ -51,6 +51,8 @@ services:
       # Configure the real HTTPS webhook destination in the Render dashboard.
       - key: DELIVERY_URL
         sync: false
+      - key: DELIVERY_SIGNING_SECRET
+        sync: false
       - key: DELIVERY_TIMEOUT_SECONDS
         value: "10"
       - key: PROCESSING_LEASE_SECONDS

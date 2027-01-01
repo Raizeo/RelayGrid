@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -65,6 +65,8 @@ class WorkerSettings:
     event_retention_days: int = 30
     event_retention_batch_size: int = 100
     event_retention_interval_seconds: float = 60.0
+    # repr=False keeps the secret out of logged or printed settings.
+    delivery_signing_secret: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -266,7 +268,12 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     retry_base = _parse_float(env, "RETRY_BACKOFF_BASE_SECONDS", 2.0, min_value=0.1)
     retry_max = _parse_float(env, "RETRY_BACKOFF_MAX_SECONDS", 300.0, min_value=retry_base)
 
+    # Blank means unsigned (Compose passes an empty string for unset variables).
+    # A non-blank secret is used exactly as given, so it matches the receiver's copy.
+    signing_secret = env.get("DELIVERY_SIGNING_SECRET") or ""
+
     return WorkerSettings(
+        delivery_signing_secret=signing_secret if signing_secret.strip() else None,
         delivery_url=_parse_http_url(env, "DELIVERY_URL", "http://127.0.0.1:8001/webhooks/test"),
         allow_insecure_http_destinations=parse_bool_str(
             env.get("ALLOW_INSECURE_HTTP_DESTINATIONS"),
