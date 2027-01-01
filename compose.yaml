@@ -93,6 +93,7 @@ services:
       METRICS_ENABLED: ${METRICS_ENABLED:-true}
       WORKER_METRICS_HOST: 0.0.0.0
       WORKER_METRICS_PORT: ${WORKER_METRICS_PORT:-9000}
+      WORKER_HEALTH_MAX_STALL_SECONDS: ${WORKER_HEALTH_MAX_STALL_SECONDS:-120}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_always_on}
@@ -104,6 +105,12 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; port = os.environ.get('WORKER_METRICS_PORT', '9000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/ready', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   # Shows the traces, see "Tracing" in the README. Not started without the profile.
   jaeger:

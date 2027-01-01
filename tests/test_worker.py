@@ -600,3 +600,110 @@ def test_delivery_signs_exact_bytes_only_when_configured(database, monkeypatch, 
     assert signature == "sha256=" + hmac.new(secret.encode(), request.content, hashlib.sha256).hexdigest()
     assert secret not in caplog.text
     assert signature.removeprefix("sha256=") not in caplog.text
+
+
+def _http_get(port: int, path: str) -> tuple[int, str, str]:
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8")
+        return resp.status, resp.getheader("Content-Type", ""), body
+    finally:
+        conn.close()
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_worker_probe_endpoints_healthy_stalled_stopping_and_db_error(database, monkeypatch):
+    import json
+    import time
+
+    worker.stopping.clear()
+    worker.record_heartbeat()
+    port = _free_port()
+    server = worker.start_worker_metrics_server(port=port, addr="127.0.0.1")
+    assert server is not None
+    try:
+        status, ctype, body = _http_get(port, "/health")
+        assert status == 200
+        assert "application/json" in ctype
+        assert json.loads(body)["status"] == "ok"
+
+        status, ctype, body = _http_get(port, "/ready")
+        assert status == 200
+        assert "application/json" in ctype
+        assert json.loads(body) == {"status": "ready", "database": "ok"}
+
+        status, ctype, body = _http_get(port, "/metrics")
+        assert status == 200
+        assert "text/plain" in ctype
+
+        # Stalled heartbeat -> 503
+        worker.record_heartbeat(time.monotonic() - worker.WORKER_HEALTH_MAX_STALL_SECONDS - 5.0)
+        status, _, body = _http_get(port, "/health")
+        assert status == 503
+        assert json.loads(body)["status"] == "stalled"
+
+        # DB failure -> 503 without leaking exception details
+        def broken_session():
+            raise RuntimeError("secret-db-password")
+
+        monkeypatch.setattr(worker, "SessionLocal", broken_session)
+        status, _, body = _http_get(port, "/ready")
+        assert status == 503
+        assert json.loads(body) == {"status": "not_ready", "database": "error"}
+        assert "secret-db-password" not in body
+
+        # Shutting down -> both /health and /ready return 503
+        worker.record_heartbeat()
+        worker.stopping.set()
+        assert _http_get(port, "/health")[0] == 503
+        assert _http_get(port, "/ready")[0] == 503
+    finally:
+        worker.stopping.clear()
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_probes_stay_up_when_metrics_disabled(database, monkeypatch):
+    monkeypatch.setenv("METRICS_ENABLED", "false")
+    worker.stopping.clear()
+    worker.record_heartbeat()
+    port = _free_port()
+    server = worker.start_worker_metrics_server(port=port, addr="127.0.0.1")
+    assert server is not None
+    try:
+        assert _http_get(port, "/health")[0] == 200
+        assert _http_get(port, "/ready")[0] == 200
+        assert _http_get(port, "/metrics")[0] == 404
+        assert _http_get(port, "/unknown")[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_health_stall_setting_respects_delivery_timeout(monkeypatch):
+    from app.settings import SettingsError, load_settings
+
+    env = {
+        "DATABASE_URL": "sqlite:///:memory:",
+        "DELIVERY_TIMEOUT_SECONDS": "30",
+        "PROCESSING_LEASE_SECONDS": "60",
+        "WORKER_POLL_INTERVAL": "5",
+        "WORKER_HEALTH_MAX_STALL_SECONDS": "10",
+    }
+    try:
+        load_settings(env)
+    except SettingsError as exc:
+        assert "WORKER_HEALTH_MAX_STALL_SECONDS" in str(exc)
+    else:
+        raise AssertionError("Expected SettingsError for stall threshold below delivery timeout + poll interval")

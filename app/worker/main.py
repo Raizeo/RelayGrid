@@ -9,14 +9,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
-from prometheus_client import start_http_server
-from sqlalchemy import case, delete, func, or_, select
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from sqlalchemy import case, delete, func, or_, select, text
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
@@ -56,6 +58,7 @@ BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
 BACKOFF_MAX = _worker_settings.retry_backoff_max_seconds
 WORKER_METRICS_HOST = _worker_settings.metrics_host
 WORKER_METRICS_PORT = _worker_settings.metrics_port
+WORKER_HEALTH_MAX_STALL_SECONDS = _worker_settings.health_max_stall_seconds
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
 EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
@@ -96,6 +99,8 @@ logging_handler.setFormatter(JsonFormatter())
 logging.basicConfig(level=_settings.log_level, handlers=[logging_handler])
 logger = logging.getLogger("relaygrid.worker")
 stopping = threading.Event()
+_heartbeat_lock = threading.Lock()
+_last_heartbeat: float | None = None
 _queue_metrics_refresh_lock = threading.Lock()
 _queue_metrics_last_refresh: float | None = None
 
@@ -498,13 +503,91 @@ def send_and_record(
     return outcome
 
 
+def record_heartbeat(timestamp: float | None = None) -> float:
+    """Update the worker loop monotonic heartbeat timestamp."""
+    global _last_heartbeat
+    value = time.monotonic() if timestamp is None else timestamp
+    with _heartbeat_lock:
+        _last_heartbeat = value
+    return value
+
+
+def worker_health_status(
+    *,
+    now: float | None = None,
+    max_stall_seconds: float | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Return HTTP status code and JSON body for worker liveness (`GET /health`)."""
+    if stopping.is_set():
+        return 503, {"status": "stopping"}
+    with _heartbeat_lock:
+        last = _last_heartbeat
+    if last is None:
+        return 503, {"status": "starting"}
+    current = time.monotonic() if now is None else now
+    threshold = WORKER_HEALTH_MAX_STALL_SECONDS if max_stall_seconds is None else max_stall_seconds
+    age = max(0.0, current - last)
+    if age > threshold:
+        return 503, {"status": "stalled", "seconds_since_heartbeat": round(age, 2)}
+    return 200, {"status": "ok", "seconds_since_heartbeat": round(age, 2)}
+
+
+def worker_readiness_status() -> tuple[int, dict[str, Any]]:
+    """Return HTTP status code and JSON body for worker readiness (`GET /ready`)."""
+    if stopping.is_set():
+        return 503, {"status": "stopping", "database": "skipped"}
+    try:
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+    except Exception:
+        return 503, {"status": "not_ready", "database": "error"}
+    return 200, {"status": "ready", "database": "ok"}
+
+
+class _WorkerProbeHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+    def _send_bytes(self, status: int, content_type: str, payload: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        self._send_bytes(status, "application/json", json.dumps(body).encode("utf-8"))
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        if path == "/health":
+            status, body = worker_health_status()
+            self._send_json(status, body)
+        elif path == "/ready":
+            status, body = worker_readiness_status()
+            self._send_json(status, body)
+        elif path == "/metrics":
+            if not metrics_enabled():
+                self._send_json(404, {"error": "metrics_disabled"})
+                return
+            self._send_bytes(200, CONTENT_TYPE_LATEST, generate_latest())
+        else:
+            self._send_json(404, {"error": "not_found"})
+
+
 def start_worker_metrics_server(port: int | None = None, addr: str | None = None):
-    """Start the worker Prometheus HTTP server when enabled and port > 0."""
+    """Start the worker HTTP server for `/health`, `/ready`, and (when enabled) `/metrics`.
+
+    Setting `port <= 0` disables binding completely. When `METRICS_ENABLED=false`
+    and `port > 0`, `/health` and `/ready` remain available while `/metrics` returns 404.
+    """
     target_port = WORKER_METRICS_PORT if port is None else port
     target_addr = WORKER_METRICS_HOST if addr is None else addr
-    if not metrics_enabled() or target_port <= 0:
+    if target_port <= 0:
         return None
-    server, _thread = start_http_server(target_port, addr=target_addr)
+    server = ThreadingHTTPServer((target_addr, target_port), _WorkerProbeHandler)
+    thread = threading.Thread(target=server.serve_forever, name="relaygrid-worker-http", daemon=True)
+    thread.start()
     logger.info("worker_metrics_started", extra={"metrics_host": target_addr, "metrics_port": target_port})
     return server
 
@@ -514,6 +597,7 @@ def run_worker() -> None:
         "worker_started",
         extra={"delivery_url": DELIVERY_URL, "signing_enabled": DELIVERY_SIGNING_SECRET is not None, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
+    record_heartbeat()
     metrics_server = start_worker_metrics_server()
     next_retention_cleanup = 0.0
     try:
@@ -521,6 +605,7 @@ def run_worker() -> None:
             telemetry.instrument_client(client)
             with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
                 while not stopping.is_set():
+                    record_heartbeat()
                     monotonic_now = time.monotonic()
                     if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
                         try:
