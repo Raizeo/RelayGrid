@@ -98,6 +98,51 @@ def test_error_codes_are_exposed_in_event_and_attempt_api_responses(client, monk
     assert console_attempts.json()["items"][0]["error_code"] == "http_5xx_server"
 
 
+def test_ordering_key_validation_inspection_and_explicit_failed_head_release(client, monkeypatch):
+    invalid = client.post(
+        "/v1/events",
+        json={"event_type": "account.updated", "payload": {}, "ordering_key": "bad key"},
+    )
+    assert invalid.status_code == 422
+
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    first = client.post(
+        "/v1/events",
+        json={"event_type": "account.updated", "payload": {"id": "a1"}, "ordering_key": "account.a1"},
+    )
+    second = client.post(
+        "/v1/events",
+        json={"event_type": "account.deleted", "payload": {"id": "a1"}, "ordering_key": "account.a1"},
+    )
+    first_id = UUID(first.json()["id"])
+    assert first.status_code == second.status_code == 202
+    assert first.json()["ordering_key"] == "account.a1"
+
+    claim = worker.claim_events()
+    assert [event_id for event_id, _ in claim] == [first_id]
+    transport = httpx.MockTransport(lambda _request: httpx.Response(400))
+    with httpx.Client(transport=transport) as delivery_client:
+        worker.deliver_event(*claim[0], client=delivery_client)
+
+    attempts = client.get(f"/v1/events/{first_id}/attempts")
+    assert attempts.json()[0]["ordering_key"] == "account.a1"
+    assert worker.claim_events() == []
+
+    released = client.post(f"/v1/events/{first_id}/ordering/release")
+    assert released.status_code == 200
+    assert released.json()["ordering_key"] == "account.a1"
+    assert released.json()["policy"] == "later_deliveries_may_proceed"
+    assert "payload" not in released.json()
+    assert [event_id for event_id, _ in worker.claim_events()] == [UUID(second.json()["id"])]
+
+    audit = client.get(
+        "/v1/audit-logs",
+        params={"action": "ordering.predecessor_released", "resource_id": str(first_id)},
+    )
+    assert audit.status_code == 200
+    assert audit.json()["total"] == 1
+
+
 def test_idempotency_key_returns_existing_event(database):
     body = receiver.EventCreate(event_type="order.created", payload={"id": "ord_1", "amount": 100})
     reordered = receiver.EventCreate(event_type=" order.created ", payload={"amount": 100, "id": "ord_1"})

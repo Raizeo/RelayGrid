@@ -6,7 +6,7 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
@@ -34,6 +34,7 @@ from app.metrics import (
     render_metrics,
 )
 from app.receiver.console_api import create_console_router
+from app.receiver.destination_api import create_destination_router, enqueue_destinations
 from app.receiver.errors import (
     ErrorEnvelope,
     install_error_openapi_schema,
@@ -209,17 +210,18 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
     allow_headers=["Content-Type", "Idempotency-Key", "X-API-Key", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
 )
 
 
-EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
+EventStatus = Literal["routed", "pending", "processing", "retry_scheduled", "delivered", "failed"]
 
 
 class AuditAction(StrEnum):
     EVENT_REPLAYED = "event.replayed"
+    ORDERING_PREDECESSOR_RELEASED = "ordering.predecessor_released"
     DESTINATION_CREATED = "destination.created"
     DESTINATION_UPDATED = "destination.updated"
     DESTINATION_DELETED = "destination.deleted"
@@ -229,6 +231,7 @@ class AuditAction(StrEnum):
 
 AUDIT_METADATA_ALLOWLIST = {
     AuditAction.EVENT_REPLAYED: frozenset({"original_event_id", "replayed_event_id"}),
+    AuditAction.ORDERING_PREDECESSOR_RELEASED: frozenset(),
     AuditAction.DESTINATION_CREATED: frozenset(),
     AuditAction.DESTINATION_UPDATED: frozenset(),
     AuditAction.DESTINATION_DELETED: frozenset(),
@@ -248,9 +251,13 @@ class EventCreate(BaseModel):
     payload: dict[str, Any]
     schema_id: str | None = Field(default=None, pattern=SCHEMA_ID_PATTERN)
     schema_version: int | None = Field(default=None, ge=1, le=MAX_VERSION)
+    destination_ids: list[UUID] | None = Field(default=None, min_length=1, max_length=100)
+    ordering_key: str | None = Field(default=None, min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._:-]+$")
 
     @model_validator(mode="after")
     def version_needs_schema(self):
+        if self.destination_ids is not None and len(set(self.destination_ids)) != len(self.destination_ids):
+            raise ValueError("Duplicate destination IDs")
         if self.schema_version is not None and self.schema_id is None:
             raise PydanticCustomError(
                 "schema_id_required", "schema_version requires schema_id"
@@ -296,6 +303,16 @@ class EventResponse(BaseModel):
     request_id: str | None = None
     schema_id: str | None = None
     schema_version: int | None = None
+    ordering_key: str | None = None
+    ordering_released_at: datetime | None = None
+    destination_ids: list[UUID] | None = None
+
+
+class OrderingReleaseResponse(BaseModel):
+    event_id: UUID
+    ordering_key: str
+    released_at: datetime
+    policy: Literal["later_deliveries_may_proceed"]
 
 
 class EventPage(BaseModel):
@@ -338,6 +355,8 @@ class AttemptResponse(BaseModel):
     error_code: DeliveryErrorCode | None
     duration_ms: int | None
     next_retry_at: datetime | None
+    ordering_key: str | None = None
+    ordering_released_at: datetime | None = None
 
 
 async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
@@ -367,9 +386,31 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
         existing.event_type == event_data.event_type
         and canonical_payload(existing.payload) == canonical_payload(event_data.payload)
         and existing.schema_id == event_data.schema_id
+        and existing.ordering_key == event_data.ordering_key
+        and existing.destination_ids == (sorted(str(i) for i in event_data.destination_ids) if event_data.destination_ids is not None else None)
         # A retry that names no version keeps the one the event was accepted with.
         and event_data.schema_version in (None, existing.schema_version)
     )
+
+
+def assign_ordering_position(db: Session, event: Event) -> None:
+    """Serialize acceptance in a key group and assign a strictly increasing position."""
+    if event.ordering_key is None or event.destination_ids is not None:
+        return
+    if db.get_bind().dialect.name == "postgresql":
+        lock_name = f"relaygrid.ordering:{event.ordering_key}"
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_name, 0))))
+        now = db.scalar(select(func.clock_timestamp()))
+    else:
+        now = datetime.now(timezone.utc)
+    previous = db.scalar(
+        select(func.max(Event.created_at)).where(Event.ordering_key == event.ordering_key)
+    )
+    if previous is not None:
+        if previous.tzinfo is None:
+            previous = previous.replace(tzinfo=timezone.utc)
+        now = max(now, previous + timedelta(microseconds=1))
+    event.created_at = now
 
 
 def make_audit_log(
@@ -417,6 +458,10 @@ def save_event(
     with telemetry.span("relaygrid.accept", SpanKind.PRODUCER, links=links) as span:
         event.traceparent = telemetry.traceparent()
         db.add(event)
+        if event.destination_ids is not None:
+            event.status = "routed"
+            db.flush()
+            enqueue_destinations(db, event)
         if audit_log is not None:
             db.add(audit_log)
         db.commit()
@@ -442,7 +487,8 @@ def readiness_check(db: Session = Depends(get_db)):
                 text(
                     "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
                     "last_error, created_at, delivered_at, idempotency_key, request_id, "
-                    "processing_started_at, traceparent, schema_id, schema_version "
+                    "processing_started_at, traceparent, schema_id, schema_version, "
+                    "ordering_key, ordering_released_at "
                     "FROM events LIMIT 1"
                 )
             )
@@ -499,6 +545,9 @@ def create_event(
             request_id=value.request_id,
             schema_id=value.schema_id,
             schema_version=value.schema_version,
+            ordering_key=value.ordering_key,
+            ordering_released_at=value.ordering_released_at,
+            destination_ids=value.destination_ids,
         )
 
     def record_ingestion(outcome: str) -> None:
@@ -537,8 +586,11 @@ def create_event(
         payload=event_data.payload,
         idempotency_key=idempotency_key,
         request_id=request_id,
+        ordering_key=event_data.ordering_key,
+        destination_ids=sorted(str(i) for i in event_data.destination_ids) if event_data.destination_ids is not None else None,
     )
     try:
+        assign_ordering_position(db, event)
         save_event(db, event)
     except IntegrityError:
         db.rollback()
@@ -777,6 +829,9 @@ def list_events(
                 request_id=event.request_id,
                 schema_id=event.schema_id,
                 schema_version=event.schema_version,
+                ordering_key=event.ordering_key,
+                ordering_released_at=event.ordering_released_at,
+        destination_ids=event.destination_ids,
             )
             for event in page_rows
         ],
@@ -811,6 +866,9 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
         request_id=event.request_id,
         schema_id=event.schema_id,
         schema_version=event.schema_version,
+        ordering_key=event.ordering_key,
+        ordering_released_at=event.ordering_released_at,
+        destination_ids=event.destination_ids,
     )
 
 
@@ -820,7 +878,8 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
     responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
 )
 def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
-    if db.get(Event, event_id) is None:
+    event = db.get(Event, event_id)
+    if event is None:
         raise HTTPException(status_code=404, detail="Event not found")
     attempts = db.scalars(
         select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id).order_by(DeliveryAttempt.attempt_number)
@@ -837,9 +896,65 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
             error_code=attempt.error_code,
             duration_ms=attempt.duration_ms,
             next_retry_at=attempt.next_retry_at,
+            ordering_key=event.ordering_key,
+            ordering_released_at=event.ordering_released_at,
         )
         for attempt in attempts
     ]
+
+
+@app.post(
+    "/v1/events/{event_id}/ordering/release",
+    response_model=OrderingReleaseResponse,
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}, 409: {"model": ErrorEnvelope}},
+)
+def release_ordering_predecessor(
+    event_id: UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_api_key),
+):
+    event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    if event.status != "failed" or event.ordering_key is None:
+        raise HTTPException(status_code=409, detail="Only a failed ordered delivery can be released")
+    if event.ordering_released_at is not None:
+        raise HTTPException(status_code=409, detail="Ordering predecessor is already released")
+    earlier = db.scalar(
+        select(Event.id)
+        .where(
+            Event.destination_ids.is_(None),
+            Event.ordering_key == event.ordering_key,
+            Event.ordering_released_at.is_(None),
+            Event.status != "delivered",
+            or_(
+                Event.created_at < event.created_at,
+                and_(Event.created_at == event.created_at, Event.id < event.id),
+            ),
+        )
+        .limit(1)
+    )
+    if earlier is not None:
+        raise HTTPException(status_code=409, detail="Release the earlier blocking delivery first")
+
+    released_at = datetime.now(timezone.utc)
+    event.ordering_released_at = released_at
+    db.add(
+        make_audit_log(
+            action=AuditAction.ORDERING_PREDECESSOR_RELEASED,
+            resource_type="event",
+            resource_id=str(event.id),
+            request_id=request_id_for(request),
+        )
+    )
+    db.commit()
+    return OrderingReleaseResponse(
+        event_id=event.id,
+        ordering_key=event.ordering_key,
+        released_at=released_at,
+        policy="later_deliveries_may_proceed",
+    )
 
 
 @app.get(
@@ -925,6 +1040,8 @@ def replay_event(
         # The payload was validated when it was accepted; keep that record.
         schema_id=original.schema_id,
         schema_version=original.schema_version,
+        ordering_key=original.ordering_key,
+        destination_ids=original.destination_ids,
     )
     audit_log = make_audit_log(
         action=AuditAction.EVENT_REPLAYED,
@@ -937,6 +1054,7 @@ def replay_event(
         },
     )
     try:
+        assign_ordering_position(db, replay)
         save_event(db, replay, replay_of=original, audit_log=audit_log)
     except SQLAlchemyError:
         db.rollback()
@@ -958,6 +1076,9 @@ def replay_event(
         request_id=replay.request_id,
         schema_id=replay.schema_id,
         schema_version=replay.schema_version,
+        ordering_key=replay.ordering_key,
+        ordering_released_at=replay.ordering_released_at,
+        destination_ids=replay.destination_ids,
     )
 
 
@@ -975,3 +1096,5 @@ app.include_router(
         test_webhook_flag=test_webhook_enabled,
     )
 )
+
+app.include_router(create_destination_router(require_api_key))
