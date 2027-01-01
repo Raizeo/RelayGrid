@@ -34,6 +34,7 @@ class Event(Base):
             ["event_schema_versions.schema_id", "event_schema_versions.version"],
             name="fk_events_schema_version",
         ),
+        Index("ix_events_ordering_key_created_id", "ordering_key", "created_at", "id"),
     )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -52,6 +53,8 @@ class Event(Base):
     traceparent = mapped_column(String(55), nullable=True)
     schema_id = mapped_column(String(255), nullable=True)
     schema_version = mapped_column(Integer, nullable=True)
+    ordering_key = mapped_column(String(255), nullable=True)
+    ordering_released_at = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class EventSchemaVersion(Base):
@@ -104,7 +107,7 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
     __table_args__ = (
         CheckConstraint(
-            "action IN ('event.replayed', 'destination.created', 'destination.updated', "
+            "action IN ('event.replayed', 'ordering.predecessor_released', 'destination.created', 'destination.updated', "
             "'destination.deleted', 'secret.rotated', 'api_key.revoked')",
             name="ck_audit_logs_action",
         ),

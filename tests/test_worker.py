@@ -5,6 +5,7 @@ import json
 import logging
 from pathlib import Path
 from random import Random
+from uuid import UUID
 
 import httpx
 import pytest
@@ -67,6 +68,81 @@ def test_transient_failure_schedules_jittered_retry(database, monkeypatch):
         assert event.error_code == "http_5xx_server"
         assert attempt.next_retry_at == event.next_attempt_at
     assert worker.retry_delay(1, Random(4)) >= worker.BACKOFF_BASE * 0.5
+
+
+def test_ordered_delivery_blocks_successor_until_predecessor_delivers(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    first = make_event(database, ordering_key="account-1")
+    second = make_event(database, ordering_key="account-1")
+    independent = make_event(database, ordering_key="account-2")
+    unkeyed = make_event(database)
+
+    claimed = worker.claim_events(batch_size=10)
+    assert {event_id for event_id, _ in claimed} == {first, independent, unkeyed}
+    assert second not in {event_id for event_id, _ in claimed}
+
+    first_claim = next(item for item in claimed if item[0] == first)
+    transport = httpx.MockTransport(lambda _request: httpx.Response(204))
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*first_claim, client=client)
+
+    assert [event_id for event_id, _ in worker.claim_events(batch_size=10)] == [second]
+
+
+def test_retrying_and_failed_ordered_predecessors_block_successors(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+    first = make_event(database, ordering_key="account-1")
+    second = make_event(database, ordering_key="account-1")
+    claimed = worker.claim_events()
+    assert [event_id for event_id, _ in claimed] == [first]
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(503))
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+    assert worker.claim_events() == []
+
+    with database() as db:
+        predecessor = db.get(Event, first)
+        assert predecessor.status == "retry_scheduled"
+        predecessor.status = "failed"
+        db.commit()
+    assert worker.claim_events() == []
+    with database() as db:
+        db.get(Event, first).ordering_released_at = datetime.now(timezone.utc)
+        db.commit()
+    assert [event_id for event_id, _ in worker.claim_events()] == [second]
+
+
+def test_equal_timestamp_ordered_events_use_id_as_stable_tiebreaker(database):
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    first_id = UUID("00000000-0000-0000-0000-000000000001")
+    second_id = UUID("00000000-0000-0000-0000-000000000002")
+    with database() as db:
+        db.add_all(
+            [
+                Event(id=second_id, event_type="test", payload={}, ordering_key="same", created_at=timestamp),
+                Event(id=first_id, event_type="test", payload={}, ordering_key="same", created_at=timestamp),
+            ]
+        )
+        db.commit()
+
+    assert [event_id for event_id, _ in worker.claim_events(batch_size=2)] == [first_id]
+
+
+def test_retention_keeps_an_unreleased_failed_ordering_head(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=31)
+    blocked = make_event(database, status="failed", ordering_key="account-old", created_at=old)
+    make_event(database, status="failed", created_at=old)
+
+    assert worker.cleanup_terminal_events(now=now) == 1
+    with database() as db:
+        assert db.get(Event, blocked) is not None
+        db.get(Event, blocked).ordering_released_at = now
+        db.commit()
+    assert worker.cleanup_terminal_events(now=now) == 1
 
 
 def test_permanent_failure_dead_letters_event(database, monkeypatch):

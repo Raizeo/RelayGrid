@@ -211,7 +211,7 @@ def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres
             {"id": uuid4()},
         )
 
-    assert migrate() == ["0003_delivery_error_codes.sql"]
+    assert migrate() == ["0008_delivery_ordering.sql"]
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
         assert versions == migration_versions()
@@ -303,6 +303,58 @@ def test_a_worker_skips_events_that_another_one_is_claiming(postgres):
 
     assert (len(first), len(second)) == (2, 1)
     assert {event_id for event_id, _ in first + second} == ids
+
+
+def test_concurrent_workers_claim_at_most_one_delivery_per_ordering_key(postgres):
+    first_group = add_events(postgres, 2, ordering_key="account-1")
+    other_group = add_events(postgres, 1, ordering_key="account-2")
+    start = Barrier(2)
+
+    def claim(_):
+        start.wait(10)
+        return worker.claim_events(batch_size=3)
+
+    with ThreadPoolExecutor(2) as pool:
+        claims = [item for batch in pool.map(claim, range(2)) for item in batch]
+
+    claimed_ids = [event_id for event_id, _ in claims]
+    assert len(set(claimed_ids) & first_group) == 1
+    assert set(claimed_ids) & other_group == other_group
+    with postgres() as db:
+        active = db.scalars(select(Event).where(Event.status == "processing")).all()
+        assert sum(event.ordering_key == "account-1" for event in active) == 1
+
+
+def test_concurrent_acceptance_serializes_ordering_positions(postgres):
+    start = Barrier(2)
+
+    def accept(n):
+        response = Response()
+        with postgres() as db:
+            start.wait(10)
+            event = receiver.create_event(
+                receiver.EventCreate(
+                    event_type="account.updated", payload={"n": n}, ordering_key="account-race"
+                ),
+                Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []}),
+                response,
+                idempotency_key=None,
+                db=db,
+                _=None,
+            )
+            return event.id, event.created_at
+
+    with ThreadPoolExecutor(2) as pool:
+        accepted = list(pool.map(accept, (1, 2)))
+
+    assert accepted[0][1] != accepted[1][1]
+    claims = worker.claim_events(batch_size=2)
+    assert len(claims) == 1
+    with postgres() as db:
+        stored = db.scalars(
+            select(Event).where(Event.id.in_([event_id for event_id, _ in accepted])).order_by(Event.created_at)
+        ).all()
+        assert claims[0][0] == stored[0].id
 
 
 def test_many_workers_claim_every_event_once(postgres):
@@ -571,7 +623,7 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == ["0007_event_schema_registry.sql", "0008_delivery_ordering.sql"]
 
     with engine.connect() as connection:
         row = connection.execute(

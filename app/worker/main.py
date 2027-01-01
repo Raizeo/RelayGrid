@@ -16,7 +16,8 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, exists, func, or_, select
+from sqlalchemy.orm import aliased
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
@@ -215,6 +216,19 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     with suppress_instrumentation(), SessionLocal() as db, db.begin():
         effective_now = aware_utc(now) if now is not None else _db_now(db)
         lease_cutoff = effective_now - timedelta(seconds=PROCESSING_LEASE)
+        predecessor = aliased(Event)
+        has_blocking_predecessor = exists(
+            select(1).where(
+                predecessor.ordering_key == Event.ordering_key,
+                predecessor.ordering_key.is_not(None),
+                or_(
+                    predecessor.created_at < Event.created_at,
+                    and_(predecessor.created_at == Event.created_at, predecessor.id < Event.id),
+                ),
+                predecessor.status != "delivered",
+                predecessor.ordering_released_at.is_(None),
+            )
+        )
         candidates = db.scalars(
             select(Event)
             .where(
@@ -222,7 +236,8 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                     (Event.status.in_(("pending", "retry_scheduled")))
                     & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= effective_now),
                     (Event.status == "processing") & (Event.processing_started_at <= lease_cutoff),
-                )
+                ),
+                ~has_blocking_predecessor,
             )
             .order_by(Event.created_at, Event.id)
             .limit(batch_size or BATCH_SIZE)
@@ -319,7 +334,15 @@ def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None 
         )
         candidates = db.scalars(
             select(Event)
-            .where(Event.status.in_(("delivered", "failed")), terminal_at <= cutoff)
+            .where(
+                Event.status.in_(("delivered", "failed")),
+                terminal_at <= cutoff,
+                or_(
+                    Event.status == "delivered",
+                    Event.ordering_key.is_(None),
+                    Event.ordering_released_at.is_not(None),
+                ),
+            )
             .order_by(terminal_at, Event.id)
             .limit(limit)
             .with_for_update(skip_locked=True)
@@ -563,4 +586,3 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     run_worker()
-    
