@@ -1,5 +1,20 @@
 export type EventStatus = "delivered" | "pending" | "processing" | "retry_scheduled" | "failed";
 export type AttemptStatus = "processing" | "delivered" | "retry_scheduled" | "failed" | "interrupted";
+export type DeliveryErrorCode =
+  | "http_3xx_redirect"
+  | "http_408_timeout"
+  | "http_425_too_early"
+  | "http_429_rate_limited"
+  | "http_4xx_client"
+  | "http_5xx_server"
+  | "connect_timeout"
+  | "read_timeout"
+  | "connect_error"
+  | "dns_error"
+  | "tls_error"
+  | "network_error"
+  | "lease_expired"
+  | "max_attempts_exhausted";
 export type TimeRange = "24h" | "7d" | "30d";
 export type EventSort = "newest" | "oldest" | "attempts_desc";
 export type ThemeMode = "dark" | "light";
@@ -19,6 +34,7 @@ export interface ApiEvent {
   delivered_at?: string | null;
   next_attempt_at?: string | null;
   last_error?: string | null;
+  error_code?: DeliveryErrorCode | null;
   request_id?: string | null;
 }
 
@@ -37,6 +53,7 @@ export interface ApiAttempt {
   completed_at?: string | null;
   response_status?: number | null;
   error?: string | null;
+  error_code?: DeliveryErrorCode | null;
   duration_ms?: number | null;
   next_retry_at?: string | null;
 }

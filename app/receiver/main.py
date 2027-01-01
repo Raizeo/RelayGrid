@@ -12,18 +12,17 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import telemetry
+from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import AuditLog, DeliveryAttempt, Event
 from app.metrics import (
@@ -35,6 +34,18 @@ from app.metrics import (
     render_metrics,
 )
 from app.receiver.console_api import create_console_router
+from app.receiver.errors import (
+    ErrorEnvelope,
+    install_error_openapi_schema,
+    register_error_handlers,
+    resolve_request_id,
+)
+from app.receiver.schema_api import (
+    MAX_VERSION,
+    SCHEMA_ID_PATTERN,
+    create_schema_router,
+    validate_against_schema,
+)
 from app.settings import get_settings
 
 
@@ -226,25 +237,8 @@ AUDIT_METADATA_ALLOWLIST = {
 }
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    errors = exc.errors()
-    for error in errors:
-        if error.get("type") == "payload_too_large":
-            return JSONResponse(
-                status_code=413,
-                content={"detail": "Event payload exceeds configured size limit"},
-            )
-    sanitized = []
-    for error in errors:
-        item = {key: value for key, value in error.items() if key != "input"}
-        if error.get("type") != "invalid_json_number":
-            item["input"] = error.get("input")
-        sanitized.append(item)
-    return JSONResponse(
-        status_code=422,
-        content={"detail": sanitized},
-    )
+register_error_handlers(app)
+install_error_openapi_schema(app)
 
 
 class EventCreate(BaseModel):
@@ -252,6 +246,16 @@ class EventCreate(BaseModel):
 
     event_type: str = Field(min_length=1, max_length=255)
     payload: dict[str, Any]
+    schema_id: str | None = Field(default=None, pattern=SCHEMA_ID_PATTERN)
+    schema_version: int | None = Field(default=None, ge=1, le=MAX_VERSION)
+
+    @model_validator(mode="after")
+    def version_needs_schema(self):
+        if self.schema_version is not None and self.schema_id is None:
+            raise PydanticCustomError(
+                "schema_id_required", "schema_version requires schema_id"
+            )
+        return self
 
     @field_validator("payload")
     @classmethod
@@ -288,7 +292,10 @@ class EventResponse(BaseModel):
     delivered_at: datetime | None = None
     next_attempt_at: datetime | None = None
     last_error: str | None = None
+    error_code: DeliveryErrorCode | None = None
     request_id: str | None = None
+    schema_id: str | None = None
+    schema_version: int | None = None
 
 
 class EventPage(BaseModel):
@@ -328,6 +335,7 @@ class AttemptResponse(BaseModel):
     completed_at: datetime | None
     response_status: int | None
     error: str | None
+    error_code: DeliveryErrorCode | None
     duration_ms: int | None
     next_retry_at: datetime | None
 
@@ -347,10 +355,7 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 
 def request_id_for(request: Request) -> str:
-    if request_id := getattr(request.state, "request_id", None):
-        return request_id
-    incoming = request.headers.get("x-request-id", "")
-    return incoming if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", incoming) else str(uuid4())
+    return resolve_request_id(request)
 
 
 def canonical_payload(payload: dict[str, Any]) -> str:
@@ -361,6 +366,9 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     return (
         existing.event_type == event_data.event_type
         and canonical_payload(existing.payload) == canonical_payload(event_data.payload)
+        and existing.schema_id == event_data.schema_id
+        # A retry that names no version keeps the one the event was accepted with.
+        and event_data.schema_version in (None, existing.schema_version)
     )
 
 
@@ -416,7 +424,7 @@ def save_event(
         span.set_attribute("relaygrid.event.id", str(event.id))
 
 
-@app.get("/health")
+@app.get("/health", responses={503: {"model": ErrorEnvelope}})
 def health_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
@@ -426,7 +434,7 @@ def health_check(db: Session = Depends(get_db)):
     return {"status": "healthy", "database": "connected"}
 
 
-@app.get("/ready")
+@app.get("/ready", responses={503: {"model": ErrorEnvelope}})
 def readiness_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
@@ -434,7 +442,8 @@ def readiness_check(db: Session = Depends(get_db)):
                 text(
                     "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
                     "last_error, created_at, delivered_at, idempotency_key, request_id, "
-                    "processing_started_at, traceparent FROM events LIMIT 1"
+                    "processing_started_at, traceparent, schema_id, schema_version "
+                    "FROM events LIMIT 1"
                 )
             )
             db.execute(
@@ -456,7 +465,17 @@ def metrics_endpoint():
     return Response(content=payload, media_type=content_type)
 
 
-@app.post("/v1/events", response_model=EventResponse, status_code=202)
+@app.post(
+    "/v1/events",
+    response_model=EventResponse,
+    status_code=202,
+    responses={
+        401: {"model": ErrorEnvelope},
+        409: {"model": ErrorEnvelope},
+        413: {"model": ErrorEnvelope},
+        422: {"model": ErrorEnvelope},
+    },
+)
 def create_event(
     event_data: EventCreate,
     request: Request,
@@ -476,7 +495,10 @@ def create_event(
             delivered_at=value.delivered_at,
             next_attempt_at=value.next_attempt_at,
             last_error=value.last_error,
+            error_code=value.error_code,
             request_id=value.request_id,
+            schema_id=value.schema_id,
+            schema_version=value.schema_version,
         )
 
     def record_ingestion(outcome: str) -> None:
@@ -502,7 +524,15 @@ def create_event(
             record_ingestion("duplicate")
             return schema(existing)
 
+    schema_version = None
+    if event_data.schema_id is not None:
+        schema_version = validate_against_schema(
+            db, event_data.schema_id, event_data.schema_version, event_data.payload
+        )
+
     event = Event(
+        schema_id=event_data.schema_id,
+        schema_version=schema_version,
         event_type=event_data.event_type,
         payload=event_data.payload,
         idempotency_key=idempotency_key,
@@ -579,7 +609,11 @@ def _decode_cursor(token: str) -> dict:
     return value
 
 
-@app.get("/v1/events", response_model=EventPage)
+@app.get(
+    "/v1/events",
+    response_model=EventPage,
+    responses={401: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
+)
 def list_events(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -739,7 +773,10 @@ def list_events(
                 delivered_at=event.delivered_at,
                 next_attempt_at=event.next_attempt_at,
                 last_error=event.last_error,
+                error_code=event.error_code,
                 request_id=event.request_id,
+                schema_id=event.schema_id,
+                schema_version=event.schema_version,
             )
             for event in page_rows
         ],
@@ -751,7 +788,11 @@ def list_events(
     )
 
 
-@app.get("/v1/events/{event_id}", response_model=EventResponse)
+@app.get(
+    "/v1/events/{event_id}",
+    response_model=EventResponse,
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
     event = db.get(Event, event_id)
     if event is None:
@@ -766,11 +807,18 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
         delivered_at=event.delivered_at,
         next_attempt_at=event.next_attempt_at,
         last_error=event.last_error,
+        error_code=event.error_code,
         request_id=event.request_id,
+        schema_id=event.schema_id,
+        schema_version=event.schema_version,
     )
 
 
-@app.get("/v1/events/{event_id}/attempts", response_model=list[AttemptResponse])
+@app.get(
+    "/v1/events/{event_id}/attempts",
+    response_model=list[AttemptResponse],
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
     if db.get(Event, event_id) is None:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -786,6 +834,7 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
             completed_at=attempt.completed_at,
             response_status=attempt.response_status,
             error=attempt.error,
+            error_code=attempt.error_code,
             duration_ms=attempt.duration_ms,
             next_retry_at=attempt.next_retry_at,
         )
@@ -793,7 +842,11 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
     ]
 
 
-@app.get("/v1/audit-logs", response_model=AuditLogPage)
+@app.get(
+    "/v1/audit-logs",
+    response_model=AuditLogPage,
+    responses={401: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
+)
 def list_audit_logs(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -844,7 +897,12 @@ def list_audit_logs(
     )
 
 
-@app.post("/v1/events/{event_id}/replay", response_model=EventResponse, status_code=202)
+@app.post(
+    "/v1/events/{event_id}/replay",
+    response_model=EventResponse,
+    status_code=202,
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def replay_event(
     event_id: UUID,
     request: Request,
@@ -864,6 +922,9 @@ def replay_event(
         event_type=original.event_type,
         payload=original.payload,
         request_id=request_id,
+        # The payload was validated when it was accepted; keep that record.
+        schema_id=original.schema_id,
+        schema_version=original.schema_version,
     )
     audit_log = make_audit_log(
         action=AuditAction.EVENT_REPLAYED,
@@ -893,7 +954,10 @@ def replay_event(
         delivered_at=replay.delivered_at,
         next_attempt_at=replay.next_attempt_at,
         last_error=replay.last_error,
+        error_code=replay.error_code,
         request_id=replay.request_id,
+        schema_id=replay.schema_id,
+        schema_version=replay.schema_version,
     )
 
 
@@ -904,6 +968,7 @@ def test_webhook(payload: dict[str, Any]):
     return {"received": True, "message": "Webhook successfully delivered"}
 
 
+app.include_router(create_schema_router(require_api_key))
 app.include_router(
     create_console_router(
         auth_dependency=require_api_key,

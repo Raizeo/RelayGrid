@@ -291,3 +291,11 @@ def test_load_settings_with_explicit_env_is_isolated_from_os_environ(monkeypatch
 def test_normalize_database_url_for_paas_providers(raw_url, expected):
     settings = load_settings(env={"DATABASE_URL": raw_url})
     assert settings.database.url == expected
+
+def test_signing_secret_is_optional_and_hidden_from_repr():
+    base = {"DATABASE_URL": "sqlite://"}
+    assert load_settings(base).worker.delivery_signing_secret is None
+    assert load_settings({**base, "DELIVERY_SIGNING_SECRET": "  "}).worker.delivery_signing_secret is None
+    settings = load_settings({**base, "DELIVERY_SIGNING_SECRET": "hidden-value"})
+    assert settings.worker.delivery_signing_secret == "hidden-value"
+    assert "hidden-value" not in repr(settings)

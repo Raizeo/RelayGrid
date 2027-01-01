@@ -1,5 +1,6 @@
 from uuid import UUID
 
+import httpx
 import pytest
 from fastapi import HTTPException, Response
 from sqlalchemy import func, select
@@ -8,6 +9,7 @@ from starlette.requests import Request
 
 from app.receiver import main as receiver
 from app.db.models import Event
+from app.worker import main as worker
 
 
 @pytest.mark.parametrize("request_id", ["a", "Z9._:-" + "a" * 58])
@@ -71,6 +73,29 @@ def test_event_ingestion_lists_details_and_attempt_history(database):
         detail = receiver.get_event(event.id, db=db, _=None)
         assert detail.payload == {"id": "pay_1"}
         assert receiver.list_attempts(event.id, db=db, _=None) == []
+
+
+def test_error_codes_are_exposed_in_event_and_attempt_api_responses(client, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    created = client.post("/v1/events", json={"event_type": "order.created", "payload": {"id": "ord_1"}})
+    assert created.status_code == 202
+    assert created.json()["error_code"] is None
+
+    claimed = worker.claim_events()
+    transport = httpx.MockTransport(lambda _request: httpx.Response(503))
+    with httpx.Client(transport=transport) as delivery_client:
+        worker.deliver_event(*claimed[0], client=delivery_client)
+
+    event_id = created.json()["id"]
+    event_response = client.get(f"/v1/events/{event_id}")
+    attempts_response = client.get(f"/v1/events/{event_id}/attempts")
+    assert event_response.status_code == 200
+    assert event_response.json()["error_code"] == "http_5xx_server"
+    assert attempts_response.status_code == 200
+    assert attempts_response.json()[0]["error_code"] == "http_5xx_server"
+    console_attempts = client.get("/v1/attempts")
+    assert console_attempts.status_code == 200
+    assert console_attempts.json()["items"][0]["error_code"] == "http_5xx_server"
 
 
 def test_idempotency_key_returns_existing_event(database):
@@ -216,7 +241,11 @@ def test_event_rejects_extra_fields_and_returns_request_id(client):
 
     assert response.status_code == 422
     assert response.headers["X-Request-ID"] == "unexpected-field"
-    assert response.json()["detail"][0]["loc"] == ["body", "other"]
+    body = response.json()
+    assert body["error"]["code"] == "validation_error"
+    assert body["error"]["request_id"] == "unexpected-field"
+    assert body["error"]["details"][0]["loc"] == ["body", "other"]
+    assert "input" not in body["error"]["details"][0]
 
 
 @pytest.mark.parametrize(("value", "status"), [("é", 202), ("éa", 413)])
