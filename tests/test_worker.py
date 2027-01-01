@@ -530,3 +530,435 @@ def test_retry_after_shorter_than_backoff_keeps_backoff_and_ignores_terminal(dat
         bad_event = db.get(Event, bad_event_id)
         assert bad_event.status == "failed"
         assert bad_event.next_attempt_at is None
+
+
+def _operational_error(message: str = "connection lost"):
+    from sqlalchemy.exc import OperationalError
+
+    return OperationalError("SELECT 1", {}, Exception(message))
+
+
+def _prepare_worker_loop(monkeypatch):
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 0)
+    monkeypatch.setattr(worker, "metrics_enabled", lambda: False)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(worker.httpx, "Client", FakeClient)
+    worker.stopping.clear()
+
+
+def test_db_retry_delay_exponential_progression_bounds_and_jitter(monkeypatch):
+    monkeypatch.setattr(worker, "DB_RETRY_BACKOFF_BASE", 2.0)
+    monkeypatch.setattr(worker, "DB_RETRY_BACKOFF_MAX", 6.0)
+
+    # Deterministic bounds check with min/max RNG stubs.
+    class MinRng:
+        @staticmethod
+        def uniform(low, _high):
+            return low
+
+    class MaxRng:
+        @staticmethod
+        def uniform(_low, high):
+            return high
+
+    assert [worker.db_retry_delay(n, rng=MaxRng()) for n in (0, 1, 2, 3, 4)] == [2.0, 2.0, 4.0, 6.0, 6.0]
+    assert [worker.db_retry_delay(n, rng=MinRng()) for n in (0, 1, 2, 3, 4)] == [1.0, 1.0, 2.0, 3.0, 3.0]
+
+    rng = Random(42)
+    for failure_count, expected_upper in ((1, 2.0), (2, 4.0), (3, 6.0), (10, 6.0)):
+        for _ in range(50):
+            delay = worker.db_retry_delay(failure_count, rng=rng)
+            assert expected_upper * 0.5 <= delay <= expected_upper
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected"),
+    [
+        (lambda: _operational_error("timeout"), True),
+        (lambda: __import__("sqlalchemy.exc", fromlist=["InterfaceError"]).InterfaceError("SELECT 1", {}, Exception("closed")), True),
+        (lambda: __import__("sqlalchemy.exc", fromlist=["TimeoutError"]).TimeoutError("pool timeout"), True),
+        (lambda: __import__("sqlalchemy.exc", fromlist=["DisconnectionError"]).DisconnectionError("dropped"), True),
+        (
+            lambda: __import__("sqlalchemy.exc", fromlist=["DBAPIError"]).DBAPIError(
+                "SELECT 1", {}, Exception("gone"), connection_invalidated=True
+            ),
+            True,
+        ),
+        (
+            lambda: __import__("sqlalchemy.exc", fromlist=["DBAPIError"]).DBAPIError(
+                "SELECT 1", {}, Exception("other"), connection_invalidated=False
+            ),
+            False,
+        ),
+        (lambda: __import__("sqlalchemy.exc", fromlist=["ProgrammingError"]).ProgrammingError("SELECT 1", {}, Exception("syntax")), False),
+        (lambda: __import__("sqlalchemy.exc", fromlist=["IntegrityError"]).IntegrityError("INSERT", {}, Exception("unique")), False),
+        (lambda: __import__("sqlalchemy.exc", fromlist=["DataError"]).DataError("INSERT", {}, Exception("bad type")), False),
+        (lambda: __import__("sqlalchemy.exc", fromlist=["InvalidRequestError"]).InvalidRequestError("bad state"), False),
+        (lambda: ValueError("bug"), False),
+        (lambda: RuntimeError("unexpected"), False),
+    ],
+)
+def test_is_retryable_db_error_classification(exc_factory, expected):
+    assert worker.is_retryable_db_error(exc_factory()) is expected
+
+
+def test_run_worker_retries_transient_db_errors_and_resets_counter_on_empty_claim(monkeypatch, caplog):
+    import json
+
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 3)
+    monkeypatch.setattr(worker, "DB_RETRY_BACKOFF_BASE", 1.0)
+    monkeypatch.setattr(worker, "DB_RETRY_BACKOFF_MAX", 10.0)
+    monkeypatch.setattr(worker, "db_retry_delay", lambda n, **_kw: float(n))
+    monkeypatch.setattr(worker, "POLL_INTERVAL", 0.01)
+
+    secret = "postgresql://user:supersecret@db.internal:5432/relaygrid"
+    outcomes = iter(
+        [
+            _operational_error(secret),
+            _operational_error(secret),
+            [],  # empty successful claim resets failure counter
+            _operational_error(secret),
+            "stop",
+        ]
+    )
+    waits: list[float] = []
+
+    def fake_claim(**_kwargs):
+        item = next(outcomes)
+        if item == "stop":
+            worker.stopping.set()
+            return []
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def fake_wait(timeout):
+        waits.append(timeout)
+        return worker.stopping.is_set()
+
+    monkeypatch.setattr(worker, "claim_events", fake_claim)
+    monkeypatch.setattr(worker.stopping, "wait", fake_wait)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="relaygrid.worker"):
+            worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    # After 2 failures (delays 1.0, 2.0), the empty claim resets the counter (poll wait 0.01),
+    # then the next failure restarts at delay 1.0 before the final "stop" empty claim (poll wait 0.01).
+    assert waits == [1.0, 2.0, 0.01, 1.0, 0.01]
+    retry_records = [r for r in caplog.records if r.getMessage() == "worker_db_retry_scheduled"]
+    assert [r.consecutive_failures for r in retry_records] == [1, 2, 1]
+    formatter = worker.JsonFormatter()
+    formatted = [json.loads(formatter.format(r)) for r in retry_records]
+    assert formatted[0]["error"] == "OperationalError"
+    assert formatted[0]["consecutive_failures"] == 1
+    assert formatted[0]["max_consecutive_failures"] == 3
+    assert formatted[0]["backoff_seconds"] == 1.0
+    assert "supersecret" not in caplog.text
+    assert all("supersecret" not in json.dumps(entry) for entry in formatted)
+
+
+def test_run_worker_stops_after_bounded_consecutive_db_failures(monkeypatch, caplog):
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 3)
+    monkeypatch.setattr(worker, "db_retry_delay", lambda n, **_kw: float(n))
+    secret = "secret-db-password-value"
+    calls = 0
+    waits: list[float] = []
+
+    def always_fail(**_kwargs):
+        nonlocal calls
+        calls += 1
+        raise _operational_error(secret)
+
+    monkeypatch.setattr(worker, "claim_events", always_fail)
+    monkeypatch.setattr(worker.stopping, "wait", lambda timeout: (waits.append(timeout), False)[1])
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="relaygrid.worker"):
+            with pytest.raises(worker.DatabaseRetryError) as exc_info:
+                worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    assert calls == 3
+    assert waits == [1.0, 2.0]
+    assert exc_info.value.consecutive_failures == 3
+    assert exc_info.value.error_type == "OperationalError"
+    assert secret not in str(exc_info.value)
+    assert secret not in caplog.text
+    assert "worker_db_failure_limit_exhausted" in caplog.text
+
+
+def test_run_worker_does_not_retry_non_retryable_db_error(monkeypatch):
+    from sqlalchemy.exc import ProgrammingError
+
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 5)
+    calls = 0
+    waits: list[float] = []
+
+    def fail_programming(**_kwargs):
+        nonlocal calls
+        calls += 1
+        raise ProgrammingError("SELECT missing", {}, Exception("relation does not exist"))
+
+    monkeypatch.setattr(worker, "claim_events", fail_programming)
+    monkeypatch.setattr(worker.stopping, "wait", lambda timeout: (waits.append(timeout), False)[1])
+
+    try:
+        with pytest.raises(ProgrammingError):
+            worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    assert calls == 1
+    assert waits == []
+
+
+def test_shutdown_interrupts_db_retry_backoff_immediately(monkeypatch):
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 5)
+    monkeypatch.setattr(worker, "db_retry_delay", lambda _n, **_kw: 60.0)
+    calls = 0
+
+    def fail_once(**_kwargs):
+        nonlocal calls
+        calls += 1
+        raise _operational_error("db temporarily down")
+
+    def wait_and_stop(timeout):
+        assert timeout == 60.0
+        worker.stopping.set()
+        return True
+
+    monkeypatch.setattr(worker, "claim_events", fail_once)
+    monkeypatch.setattr(worker.stopping, "wait", wait_and_stop)
+
+    try:
+        worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    assert calls == 1
+
+
+def test_db_retry_failures_do_not_increment_event_attempts_or_create_delivery_attempts(database, monkeypatch):
+    event_id = make_event(database)
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 3)
+    monkeypatch.setattr(worker, "db_retry_delay", lambda _n, **_kw: 0.01)
+
+    original_backoff_base = worker.BACKOFF_BASE
+    original_backoff_max = worker.BACKOFF_MAX
+    monkeypatch.setattr(worker, "DB_RETRY_BACKOFF_BASE", 10.0)
+    monkeypatch.setattr(worker, "DB_RETRY_BACKOFF_MAX", 20.0)
+    assert worker.retry_delay(1, Random(7)) <= original_backoff_max
+    assert worker.BACKOFF_BASE == original_backoff_base
+
+    attempts = 0
+
+    def fail_twice_then_stop(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise _operational_error("transient disconnect")
+        worker.stopping.set()
+        return []
+
+    monkeypatch.setattr(worker, "claim_events", fail_twice_then_stop)
+    monkeypatch.setattr(worker.stopping, "wait", lambda _timeout: False)
+
+    try:
+        worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt_count = db.scalar(
+            select(func.count()).select_from(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id)
+        )
+        assert event.status == "pending"
+        assert event.attempts == 0
+        assert attempt_count == 0
+
+
+def test_delivery_persistence_db_error_backs_off_without_duplicate_http_or_secret_leak(monkeypatch, caplog):
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 2)
+    monkeypatch.setattr(worker, "db_retry_delay", lambda n, **_kw: float(n))
+    secret = "delivery-commit-secret-password"
+    deliver_calls = 0
+    claim_calls = 0
+    waits: list[float] = []
+
+    def fake_claim(**_kwargs):
+        nonlocal claim_calls
+        claim_calls += 1
+        return [(f"event-{claim_calls}", f"attempt-{claim_calls}")]
+
+    def fake_deliver(_event_id, _attempt_id, _client):
+        nonlocal deliver_calls
+        deliver_calls += 1
+        raise _operational_error(secret)
+
+    monkeypatch.setattr(worker, "claim_events", fake_claim)
+    monkeypatch.setattr(worker, "deliver_event", fake_deliver)
+    monkeypatch.setattr(worker.stopping, "wait", lambda timeout: (waits.append(timeout), False)[1])
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="relaygrid.worker"):
+            with pytest.raises(worker.DatabaseRetryError) as exc_info:
+                worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    # Each claimed batch invokes deliver_event exactly once (no HTTP retry on DB error).
+    assert claim_calls == 2
+    assert deliver_calls == 2
+    assert waits == [1.0]
+    assert exc_info.value.consecutive_failures == 2
+    assert exc_info.value.error_type == "OperationalError"
+    assert secret not in str(exc_info.value)
+    assert secret not in caplog.text
+    assert "delivery_db_error" in caplog.text
+    assert "worker_db_failure_limit_exhausted" in caplog.text
+
+
+def test_maintenance_tasks_are_skipped_while_db_is_backing_off(monkeypatch):
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 3)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    monkeypatch.setattr(worker, "metrics_enabled", lambda: True)
+    monkeypatch.setattr(worker, "db_retry_delay", lambda _n, **_kw: 0.01)
+
+    cleanup_calls = 0
+    metrics_calls = 0
+    claim_calls = 0
+
+    def fake_cleanup():
+        nonlocal cleanup_calls
+        cleanup_calls += 1
+        return 0
+
+    def fake_metrics():
+        nonlocal metrics_calls
+        metrics_calls += 1
+        return True
+
+    def fake_claim(**_kwargs):
+        nonlocal claim_calls
+        claim_calls += 1
+        if claim_calls <= 2:
+            raise _operational_error("db down")
+        worker.stopping.set()
+        return []
+
+    monkeypatch.setattr(worker, "cleanup_terminal_events", fake_cleanup)
+    monkeypatch.setattr(worker, "refresh_queue_metrics", fake_metrics)
+    monkeypatch.setattr(worker, "claim_events", fake_claim)
+    monkeypatch.setattr(worker.stopping, "wait", lambda _timeout: False)
+
+    try:
+        worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    # Only called once before the first failure; skipped during consecutive retries.
+    assert claim_calls == 3
+    assert cleanup_calls == 1
+    assert metrics_calls == 1
+
+
+def test_non_retryable_db_error_in_delivery_future_drains_batch_and_fails_sanitized(monkeypatch, caplog):
+    from sqlalchemy.exc import ProgrammingError
+
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 5)
+    secret = "SELECT secret_col WHERE token='super-secret-sql-param'"
+    waits: list[float] = []
+    drained: list[str] = []
+
+    def fake_claim(**_kwargs):
+        return [("event-1", "attempt-1"), ("event-2", "attempt-2")]
+
+    def fake_deliver(event_id, _attempt_id, _client):
+        drained.append(event_id)
+        if event_id == "event-1":
+            raise ProgrammingError("UPDATE events SET status='delivered'", {"token": "super-secret-sql-param"}, Exception(secret))
+
+    monkeypatch.setattr(worker, "claim_events", fake_claim)
+    monkeypatch.setattr(worker, "deliver_event", fake_deliver)
+    monkeypatch.setattr(worker.stopping, "wait", lambda timeout: (waits.append(timeout), False)[1])
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="relaygrid.worker"):
+            with pytest.raises(worker.DatabaseFatalError) as exc_info:
+                worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    # Both futures in the batch completed before the worker raised DatabaseFatalError.
+    assert sorted(drained) == ["event-1", "event-2"]
+    assert waits == []
+    assert exc_info.value.error_type == "ProgrammingError"
+    assert exc_info.value.__cause__ is None
+    assert "super-secret-sql-param" not in str(exc_info.value)
+    assert "UPDATE events" not in str(exc_info.value)
+    assert "super-secret-sql-param" not in caplog.text
+    assert "UPDATE events" not in caplog.text
+    fatal_records = [r for r in caplog.records if r.getMessage() == "delivery_fatal_db_error"]
+    assert len(fatal_records) == 1
+    assert fatal_records[0].exc_info is None
+    assert fatal_records[0].error == "ProgrammingError"
+
+
+def test_non_db_delivery_exception_keeps_existing_behavior(monkeypatch, caplog):
+    _prepare_worker_loop(monkeypatch)
+    monkeypatch.setattr(worker, "DB_MAX_CONSECUTIVE_FAILURES", 1)
+    calls = 0
+    waits: list[float] = []
+
+    def fake_claim(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return [("event-1", "attempt-1")]
+        worker.stopping.set()
+        return []
+
+    def fake_deliver(_event_id, _attempt_id, _client):
+        raise RuntimeError("ordinary app failure")
+
+    monkeypatch.setattr(worker, "claim_events", fake_claim)
+    monkeypatch.setattr(worker, "deliver_event", fake_deliver)
+    monkeypatch.setattr(worker.stopping, "wait", lambda timeout: (waits.append(timeout), False)[1])
+
+    try:
+        with caplog.at_level(logging.ERROR, logger="relaygrid.worker"):
+            worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    # Ordinary non-DB exception is logged and does not stop the worker loop or trigger DB backoff.
+    assert calls == 2
+    assert waits == [worker.POLL_INTERVAL]
+    error_records = [r for r in caplog.records if r.getMessage() == "delivery_worker_error"]
+    assert len(error_records) == 1
+    assert error_records[0].exc_info is not None

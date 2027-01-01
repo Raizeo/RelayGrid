@@ -15,6 +15,14 @@ from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
 from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy.exc import (
+    DBAPIError,
+    DisconnectionError,
+    InterfaceError,
+    OperationalError,
+    SQLAlchemyError,
+    TimeoutError as SQLAlchemyTimeoutError,
+)
 
 from app import telemetry
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
@@ -49,6 +57,9 @@ DELIVERY_MAX_RESPONSE_BYTES = _worker_settings.delivery_max_response_bytes
 PROCESSING_LEASE = _worker_settings.processing_lease_seconds
 BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
 BACKOFF_MAX = _worker_settings.retry_backoff_max_seconds
+DB_MAX_CONSECUTIVE_FAILURES = _worker_settings.db_max_consecutive_failures
+DB_RETRY_BACKOFF_BASE = _worker_settings.db_retry_backoff_base_seconds
+DB_RETRY_BACKOFF_MAX = _worker_settings.db_retry_backoff_max_seconds
 WORKER_METRICS_HOST = _worker_settings.metrics_host
 WORKER_METRICS_PORT = _worker_settings.metrics_port
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
@@ -77,6 +88,9 @@ class JsonFormatter(logging.Formatter):
             "signal",
             "metrics_host",
             "metrics_port",
+            "consecutive_failures",
+            "max_consecutive_failures",
+            "backoff_seconds",
         ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
@@ -108,6 +122,120 @@ def _db_now(db) -> datetime:
 def retry_delay(attempt_number: int, rng: random.Random | None = None) -> float:
     upper = min(BACKOFF_MAX, BACKOFF_BASE * (2 ** max(0, attempt_number - 1)))
     return (rng or random).uniform(upper * 0.5, upper)
+
+
+RETRYABLE_DB_ERRORS = (
+    OperationalError,
+    InterfaceError,
+    SQLAlchemyTimeoutError,
+    DisconnectionError,
+)
+
+
+class DatabaseRetryError(RuntimeError):
+    """Raised when consecutive transient worker database failures exceed the configured bound."""
+
+    def __init__(self, error_type: str, consecutive_failures: int) -> None:
+        super().__init__(
+            f"Worker stopped after {consecutive_failures} consecutive database failures ({error_type})"
+        )
+        self.error_type = error_type
+        self.consecutive_failures = consecutive_failures
+
+
+class DatabaseFatalError(RuntimeError):
+    """Raised when a non-retryable SQLAlchemy error occurs during delivery persistence."""
+
+    def __init__(self, error_type: str) -> None:
+        super().__init__(f"Worker stopped after non-retryable database error ({error_type})")
+        self.error_type = error_type
+
+
+def is_retryable_db_error(exc: BaseException) -> bool:
+    """Return True only for transient SQLAlchemy database/connectivity failures."""
+    if isinstance(exc, RETRYABLE_DB_ERRORS):
+        return True
+    if isinstance(exc, DBAPIError) and getattr(exc, "connection_invalidated", False):
+        return True
+    return False
+
+
+def db_retry_delay(
+    failure_count: int,
+    *,
+    base: float | None = None,
+    max_delay: float | None = None,
+    rng: random.Random | None = None,
+) -> float:
+    """Return a jittered exponential backoff delay for transient DB failures."""
+    effective_base = DB_RETRY_BACKOFF_BASE if base is None else base
+    effective_max = DB_RETRY_BACKOFF_MAX if max_delay is None else max_delay
+    upper = min(effective_max, effective_base * (2 ** max(0, failure_count - 1)))
+    return (rng or random).uniform(upper * 0.5, upper)
+
+
+class DatabaseFailureTracker:
+    """Track consecutive transient DB failures and compute bounded retry backoff."""
+
+    def __init__(
+        self,
+        max_consecutive_failures: int,
+        base_delay_seconds: float,
+        max_delay_seconds: float,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.max_consecutive_failures = max_consecutive_failures
+        self.base_delay_seconds = base_delay_seconds
+        self.max_delay_seconds = max_delay_seconds
+        self._rng = rng
+        self.consecutive_failures = 0
+
+    def reset(self) -> None:
+        self.consecutive_failures = 0
+
+    def record_failure(self) -> tuple[int, float, bool]:
+        """Record a transient DB failure.
+
+        Returns ``(consecutive_failures, delay_seconds, exhausted)``.
+        """
+        self.consecutive_failures += 1
+        exhausted = self.consecutive_failures >= self.max_consecutive_failures
+        delay = (
+            0.0
+            if exhausted
+            else db_retry_delay(
+                self.consecutive_failures,
+                base=self.base_delay_seconds,
+                max_delay=self.max_delay_seconds,
+                rng=self._rng,
+            )
+        )
+        return self.consecutive_failures, delay, exhausted
+
+
+def _handle_retryable_db_failure(db_failures: DatabaseFailureTracker, error_name: str) -> None:
+    """Log, bound, and back off after a transient worker database failure."""
+    consecutive, delay, exhausted = db_failures.record_failure()
+    if exhausted:
+        logger.error(
+            "worker_db_failure_limit_exhausted",
+            extra={
+                "error": error_name,
+                "consecutive_failures": consecutive,
+                "max_consecutive_failures": db_failures.max_consecutive_failures,
+            },
+        )
+        raise DatabaseRetryError(error_name, consecutive) from None
+    logger.warning(
+        "worker_db_retry_scheduled",
+        extra={
+            "error": error_name,
+            "consecutive_failures": consecutive,
+            "max_consecutive_failures": db_failures.max_consecutive_failures,
+            "backoff_seconds": round(delay, 3),
+        },
+    )
+    stopping.wait(delay)
 
 
 def refresh_queue_metrics(*, force: bool = False) -> bool:
@@ -478,34 +606,69 @@ def run_worker() -> None:
     )
     metrics_server = start_worker_metrics_server()
     next_retention_cleanup = 0.0
+    db_failures = DatabaseFailureTracker(
+        max_consecutive_failures=DB_MAX_CONSECUTIVE_FAILURES,
+        base_delay_seconds=DB_RETRY_BACKOFF_BASE,
+        max_delay_seconds=DB_RETRY_BACKOFF_MAX,
+    )
     try:
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
             with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
                 while not stopping.is_set():
-                    monotonic_now = time.monotonic()
-                    if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
-                        try:
-                            cleaned = cleanup_terminal_events()
-                            if cleaned:
-                                logger.info("terminal_event_retention_cleanup", extra={"deleted": cleaned})
-                        except Exception as exc:
-                            logger.warning(
-                                "terminal_event_retention_cleanup_failed",
-                                extra={"error": type(exc).__name__},
-                            )
-                        next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
-                    if metrics_enabled():
-                        refresh_queue_metrics()
-                    claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
+                    if db_failures.consecutive_failures == 0:
+                        monotonic_now = time.monotonic()
+                        if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
+                            try:
+                                cleaned = cleanup_terminal_events()
+                                if cleaned:
+                                    logger.info("terminal_event_retention_cleanup", extra={"deleted": cleaned})
+                            except Exception as exc:
+                                logger.warning(
+                                    "terminal_event_retention_cleanup_failed",
+                                    extra={"error": type(exc).__name__},
+                                )
+                            next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
+                        if metrics_enabled():
+                            refresh_queue_metrics()
+                    try:
+                        claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
+                    except Exception as exc:
+                        if not is_retryable_db_error(exc):
+                            raise
+                        _handle_retryable_db_failure(db_failures, type(exc).__name__)
+                        continue
                     futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
+                    last_delivery_db_error: str | None = None
+                    fatal_delivery_db_error: str | None = None
                     for future in as_completed(futures):
                         try:
                             future.result()
-                        except Exception:
+                        except Exception as exc:
                             if metrics_enabled():
                                 WORKER_DELIVERY_ERRORS_TOTAL.inc()
-                            logger.exception("delivery_worker_error")
+                            if is_retryable_db_error(exc):
+                                error_name = type(exc).__name__
+                                last_delivery_db_error = error_name
+                                logger.warning(
+                                    "delivery_db_error",
+                                    extra={"error": error_name},
+                                )
+                            elif isinstance(exc, SQLAlchemyError):
+                                error_name = type(exc).__name__
+                                fatal_delivery_db_error = fatal_delivery_db_error or error_name
+                                logger.error(
+                                    "delivery_fatal_db_error",
+                                    extra={"error": error_name},
+                                )
+                            else:
+                                logger.exception("delivery_worker_error")
+                    if fatal_delivery_db_error is not None:
+                        raise DatabaseFatalError(fatal_delivery_db_error) from None
+                    if last_delivery_db_error is not None:
+                        _handle_retryable_db_failure(db_failures, last_delivery_db_error)
+                        continue
+                    db_failures.reset()
                     if not claimed:
                         stopping.wait(POLL_INTERVAL)
     finally:
