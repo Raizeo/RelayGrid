@@ -64,7 +64,7 @@ services:
       - key: WORKER_CONCURRENCY
         value: "4"
       - key: WORKER_POLL_INTERVAL
-        value: "2"
+        value: "10"
       - key: RETRY_BACKOFF_BASE_SECONDS
         value: "2"
       - key: RETRY_BACKOFF_MAX_SECONDS

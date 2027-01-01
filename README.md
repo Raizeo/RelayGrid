@@ -622,7 +622,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `EVENT_RETENTION_BATCH_SIZE` | `100` | integer `1..10000` | Maximum terminal events deleted per cleanup transaction |
 | `EVENT_RETENTION_INTERVAL_SECONDS` | `60` | finite number `>= 1` | Worker cleanup interval |
 | `WORKER_CONCURRENCY` | `4` | integer `>= 1` | Worker thread pool size |
-| `WORKER_POLL_INTERVAL` | `2` | finite number `>= 0.1` | Worker idle poll interval (seconds) |
+| `WORKER_POLL_INTERVAL` | `10` | finite number `>= 0.1` | Idle fallback poll interval in seconds. Lower it for more precise retries. |
 | `WORKER_HEALTH_HOST` | `0.0.0.0` | non-empty bind address | Worker health probe listener |
 | `WORKER_HEALTH_PORT` | `9001` | integer `1..65535` | Worker `/health` and `/ready` listener; must differ from metrics port |
 | `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | finite number `>= DELIVERY_TIMEOUT_SECONDS + WORKER_POLL_INTERVAL` | Maximum age of worker poll heartbeat |
@@ -632,6 +632,14 @@ target. Destination registration and fan-out are not implemented yet.
 | `DB_MAX_OVERFLOW` | `10` | integer `>= 0` | SQLAlchemy pool overflow |
 | `DB_POOL_RECYCLE_SECONDS` | `1800` | integer `>= 0` | SQLAlchemy connection recycle (seconds) |
 | `LOG_LEVEL` | `INFO` | `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET` | API and worker structured logs |
+
+Each PostgreSQL worker uses one dedicated session for `LISTEN relaygrid_pending`.
+Ingestion and replay send an empty notification on commit. All listening workers
+wake up and use the existing row locks and due-time checks to claim work.
+Use a session-capable connection for the listener. Transaction pooling cannot
+preserve a subscription. Workers poll on timeout and retry failed subscriptions.
+Missed notifications, expired leases and delayed retries can wait up to another
+poll interval while idle. SQLite uses polling only.
 
 All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `METRICS_ACCESS`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
 

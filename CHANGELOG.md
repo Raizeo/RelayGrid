@@ -13,6 +13,7 @@ The project is currently under active development.
 - PostgreSQL-backed event persistence.
 - SQLAlchemy database integration.
 - Background webhook delivery worker.
+- PostgreSQL notifications wake idle workers on ingestion and replay. The default fallback poll interval increases from 2 to 10 seconds.
 - Basic exponential retry scheduling.
 - Docker Compose PostgreSQL environment.
 - PostgreSQL tests for the migration, concurrent claims, and idempotency keys.

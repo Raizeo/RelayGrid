@@ -59,7 +59,7 @@ class WorkerSettings:
     max_delivery_attempts: int = 5
     batch_size: int = 10
     concurrency: int = 4
-    poll_interval_seconds: float = 2.0
+    poll_interval_seconds: float = 10.0
     retry_backoff_base_seconds: float = 2.0
     retry_backoff_max_seconds: float = 300.0
     retry_after_max_seconds: float = 86_400.0
@@ -296,7 +296,7 @@ def _parse_optional_path(env: Mapping[str, str], name: str) -> str | None:
 def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     delivery_timeout = _parse_float(env, "DELIVERY_TIMEOUT_SECONDS", 10.0, min_value=0.1)
 
-    poll_interval = _parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1)
+    poll_interval = _parse_float(env, "WORKER_POLL_INTERVAL", 10.0, min_value=0.1)
     health_port = _parse_int(env, "WORKER_HEALTH_PORT", 9001, min_value=1, max_value=65535)
     metrics_port = _parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535)
     metrics_enabled = parse_bool_str(
