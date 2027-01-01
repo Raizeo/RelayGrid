@@ -33,6 +33,10 @@ class DatabaseSettings:
     pool_size: int = 5
     max_overflow: int = 10
     pool_recycle_seconds: int = 1800
+    connect_timeout_seconds: int = 5
+    statement_timeout_ms: int = 30_000
+    lock_timeout_ms: int = 5_000
+    idle_in_transaction_timeout_ms: int = 30_000
 
 
 @dataclass(frozen=True)
@@ -268,6 +272,16 @@ def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
         pool_size=_parse_int(env, "DB_POOL_SIZE", 5, min_value=1),
         max_overflow=_parse_int(env, "DB_MAX_OVERFLOW", 10, min_value=0),
         pool_recycle_seconds=_parse_int(env, "DB_POOL_RECYCLE_SECONDS", 1800, min_value=0),
+        connect_timeout_seconds=_parse_int(
+            env, "DB_CONNECT_TIMEOUT_SECONDS", 5, min_value=1
+        ),
+        statement_timeout_ms=_parse_int(
+            env, "DB_STATEMENT_TIMEOUT_MS", 30_000, min_value=0
+        ),
+        lock_timeout_ms=_parse_int(env, "DB_LOCK_TIMEOUT_MS", 5_000, min_value=0),
+        idle_in_transaction_timeout_ms=_parse_int(
+            env, "DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", 30_000, min_value=0
+        ),
     )
 
 

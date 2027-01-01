@@ -410,6 +410,7 @@ def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
     monkeypatch.setenv("DB_CONNECT_TIMEOUT_SECONDS", "5")
     monkeypatch.setenv("DB_STATEMENT_TIMEOUT_MS", "12000")
     monkeypatch.setenv("DB_LOCK_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "45000")
 
     args = build_engine_connect_args(postgres_url.render_as_string(hide_password=False))
     engine = create_engine(postgres_url, connect_args=args)
@@ -417,8 +418,75 @@ def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
         with engine.connect() as conn:
             assert conn.execute(text("SHOW statement_timeout")).scalar_one() == "12s"
             assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "2s"
+            assert (
+                conn.execute(text("SHOW idle_in_transaction_session_timeout")).scalar_one()
+                == "45s"
+            )
     finally:
         engine.dispose()
+
+
+def test_ready_returns_503_when_schema_migrations_table_missing(postgres, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
+    engine = postgres.kw["bind"]
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE schema_migrations"))
+
+    def get_test_db():
+        with postgres() as db:
+            yield db
+
+    receiver.app.dependency_overrides[receiver.get_db] = get_test_db
+    try:
+        with TestClient(receiver.app) as client:
+            assert client.get("/ready").status_code == 503
+    finally:
+        receiver.app.dependency_overrides.pop(receiver.get_db, None)
+
+
+def test_required_postgres_migrations_match_migration_files():
+    migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
+    assert receiver.REQUIRED_POSTGRES_MIGRATIONS == frozenset(
+        path.name for path in migrations_dir.glob("*.sql")
+    )
+    assert len(receiver.REQUIRED_POSTGRES_MIGRATIONS) == len(list(migrations_dir.glob("*.sql")))
+
+
+def test_ready_returns_503_when_schema_migrations_version_is_missing(postgres, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
+    engine = postgres.kw["bind"]
+
+    def get_test_db():
+        with postgres() as db:
+            yield db
+
+    receiver.app.dependency_overrides[receiver.get_db] = get_test_db
+    try:
+        with TestClient(receiver.app) as client:
+            for version in sorted(receiver.REQUIRED_POSTGRES_MIGRATIONS):
+                with engine.begin() as conn:
+                    conn.execute(
+                        text("DELETE FROM schema_migrations WHERE version = :version"),
+                        {"version": version},
+                    )
+                assert client.get("/ready").status_code == 503, version
+                with engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            "INSERT INTO schema_migrations (version) VALUES (:version) "
+                            "ON CONFLICT (version) DO NOTHING"
+                        ),
+                        {"version": version},
+                    )
+                assert client.get("/ready").status_code == 200, version
+    finally:
+        receiver.app.dependency_overrides.pop(receiver.get_db, None)
 
 
 def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(postgres):

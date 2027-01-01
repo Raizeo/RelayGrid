@@ -3,7 +3,7 @@ from uuid import UUID
 import httpx
 import pytest
 from fastapi import HTTPException, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 
@@ -29,6 +29,63 @@ def test_health_generates_missing_or_invalid_request_id(client, request_id):
     generated = response.headers["X-Request-ID"]
     assert generated != request_id
     assert UUID(generated).version == 4
+
+
+def test_ready_returns_200_when_all_required_schema_objects_exist(client):
+    response = client.get("/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "events",
+        "delivery_attempts",
+        "audit_logs",
+        "event_schema_versions",
+        "event_schema_activations",
+    ],
+)
+def test_ready_returns_503_when_required_table_is_missing(client, database, table):
+    engine = database.kw["bind"]
+    with engine.begin() as connection:
+        if engine.dialect.name == "postgresql":
+            connection.execute(text(f"DROP TABLE {table} CASCADE"))
+        else:
+            connection.execute(text(f"DROP TABLE {table}"))
+
+    response = client.get("/ready", headers={"X-Request-ID": "ready-missing-table"})
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"]["code"] == "service_unavailable"
+    assert body["error"]["message"] == "Database schema unavailable"
+    assert body["error"]["request_id"] == "ready-missing-table"
+
+
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        ("events", "traceparent"),
+        ("events", "payload_sha256"),
+        ("events", "replay_source_id"),
+        ("delivery_attempts", "error_code"),
+        ("audit_logs", "actor_id"),
+        ("event_schema_versions", "document"),
+        ("event_schema_activations", "activated_at"),
+    ],
+)
+def test_ready_returns_503_when_required_column_is_missing(client, database, table, column):
+    engine = database.kw["bind"]
+    with engine.begin() as connection:
+        connection.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+
+    response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "service_unavailable"
 
 
 def request(request_id=None):

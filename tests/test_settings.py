@@ -18,6 +18,10 @@ def test_defaults_with_database_url():
     assert settings.database.pool_size == 5
     assert settings.database.max_overflow == 10
     assert settings.database.pool_recycle_seconds == 1800
+    assert settings.database.connect_timeout_seconds == 5
+    assert settings.database.statement_timeout_ms == 30_000
+    assert settings.database.lock_timeout_ms == 5_000
+    assert settings.database.idle_in_transaction_timeout_ms == 30_000
 
     assert settings.api.api_key is None
     assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
@@ -120,6 +124,10 @@ def test_env_example_preserves_valid_defaults():
     assert settings.worker.delivery_client_cert_path is None
     assert settings.worker.delivery_client_key_path is None
     assert settings.worker.delivery_client_key_password is None
+    assert settings.database.connect_timeout_seconds == 5
+    assert settings.database.statement_timeout_ms == 30_000
+    assert settings.database.lock_timeout_ms == 5_000
+    assert settings.database.idle_in_transaction_timeout_ms == 30_000
     assert settings.metrics_enabled is True
 
 
@@ -134,6 +142,10 @@ def test_valid_overrides_and_component_database_config():
             "DB_POOL_SIZE": "12",
             "DB_MAX_OVERFLOW": "0",
             "DB_POOL_RECYCLE_SECONDS": "900",
+            "DB_CONNECT_TIMEOUT_SECONDS": "7",
+            "DB_STATEMENT_TIMEOUT_MS": "15000",
+            "DB_LOCK_TIMEOUT_MS": "2500",
+            "DB_IDLE_IN_TRANSACTION_TIMEOUT_MS": "45000",
             "RELAYGRID_API_KEY": "api-secret",
             "RELAYGRID_CORS_ORIGINS": "https://app.example, http://localhost:3000 ",
             "MAX_EVENT_PAYLOAD_BYTES": "2048",
@@ -169,6 +181,10 @@ def test_valid_overrides_and_component_database_config():
     assert settings.database.pool_size == 12
     assert settings.database.max_overflow == 0
     assert settings.database.pool_recycle_seconds == 900
+    assert settings.database.connect_timeout_seconds == 7
+    assert settings.database.statement_timeout_ms == 15000
+    assert settings.database.lock_timeout_ms == 2500
+    assert settings.database.idle_in_transaction_timeout_ms == 45000
     assert settings.api.api_key == "api-secret"
     assert settings.api.cors_origins == ("https://app.example", "http://localhost:3000")
     assert settings.api.max_event_payload_bytes == 2048
@@ -226,6 +242,14 @@ def test_missing_database_configuration_fails_with_setting_names_and_no_secrets(
         ("DB_POOL_SIZE", "1.5"),
         ("DB_MAX_OVERFLOW", "none"),
         ("DB_POOL_RECYCLE_SECONDS", "ten"),
+        ("DB_CONNECT_TIMEOUT_SECONDS", "five"),
+        ("DB_CONNECT_TIMEOUT_SECONDS", ""),
+        ("DB_STATEMENT_TIMEOUT_MS", "30s"),
+        ("DB_STATEMENT_TIMEOUT_MS", "   "),
+        ("DB_LOCK_TIMEOUT_MS", "2.5"),
+        ("DB_LOCK_TIMEOUT_MS", ""),
+        ("DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "forever"),
+        ("DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", ""),
         ("MAX_EVENT_PAYLOAD_BYTES", "1MB"),
         ("WORKER_BATCH_SIZE", "ten"),
         ("WORKER_CONCURRENCY", ""),
@@ -261,6 +285,11 @@ def test_invalid_numeric_types_fail_with_setting_name(key, value):
         ({"DB_POOL_SIZE": "0"}, "DB_POOL_SIZE"),
         ({"DB_MAX_OVERFLOW": "-1"}, "DB_MAX_OVERFLOW"),
         ({"DB_POOL_RECYCLE_SECONDS": "-1"}, "DB_POOL_RECYCLE_SECONDS"),
+        ({"DB_CONNECT_TIMEOUT_SECONDS": "0"}, "DB_CONNECT_TIMEOUT_SECONDS"),
+        ({"DB_CONNECT_TIMEOUT_SECONDS": "-1"}, "DB_CONNECT_TIMEOUT_SECONDS"),
+        ({"DB_STATEMENT_TIMEOUT_MS": "-1"}, "DB_STATEMENT_TIMEOUT_MS"),
+        ({"DB_LOCK_TIMEOUT_MS": "-1"}, "DB_LOCK_TIMEOUT_MS"),
+        ({"DB_IDLE_IN_TRANSACTION_TIMEOUT_MS": "-1"}, "DB_IDLE_IN_TRANSACTION_TIMEOUT_MS"),
         ({"MAX_EVENT_PAYLOAD_BYTES": "1023"}, "MAX_EVENT_PAYLOAD_BYTES"),
         ({"WORKER_BATCH_SIZE": "0"}, "WORKER_BATCH_SIZE"),
         ({"WORKER_CONCURRENCY": "0"}, "WORKER_CONCURRENCY"),
@@ -323,6 +352,27 @@ def test_invalid_url_host_log_level_and_bool_fail_without_leaking_secrets():
     with pytest.raises(SettingsError) as bool_err:
         load_settings(env=_base_env(METRICS_ENABLED="maybe"))
     assert "METRICS_ENABLED" in str(bool_err.value)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "DB_CONNECT_TIMEOUT_SECONDS",
+        "DB_STATEMENT_TIMEOUT_MS",
+        "DB_LOCK_TIMEOUT_MS",
+        "DB_IDLE_IN_TRANSACTION_TIMEOUT_MS",
+    ],
+)
+@pytest.mark.parametrize("value", ["abc", "", "-5"])
+def test_database_timeout_validation_does_not_leak_database_url_credentials(key, value):
+    secret = "super-secret-db-password"
+    database_url = f"postgresql+psycopg://relaygrid:{secret}@db.internal:5432/relaygrid"
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env={"DATABASE_URL": database_url, key: value})
+    message = str(exc_info.value)
+    assert key in message
+    assert secret not in message
+    assert database_url not in message
 
 
 def test_load_settings_with_explicit_env_is_isolated_from_os_environ(monkeypatch):

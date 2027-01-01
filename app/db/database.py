@@ -1,10 +1,14 @@
-import os
-
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-from app.settings import get_settings
+from app.settings import (
+    DatabaseSettings,
+    Settings,
+    SettingsError,
+    get_settings,
+    load_settings,
+)
 
 _db_settings = get_settings().database
 DATABASE_URL = _db_settings.url
@@ -18,20 +22,36 @@ if make_url(DATABASE_URL).get_backend_name() != "sqlite":
     )
 
 
-def build_engine_connect_args(database_url: str) -> dict[str, object]:
+def build_engine_connect_args(
+    database_url: str,
+    settings: DatabaseSettings | Settings | None = None,
+) -> dict[str, object]:
     """Return bounded PostgreSQL connection and query timeout options (empty for SQLite)."""
-    url = make_url(database_url)
+    try:
+        url = make_url(database_url)
+    except Exception:
+        raise SettingsError("DATABASE_URL is not a valid database URL") from None
     if not url.drivername.startswith("postgresql"):
         return {}
-    connect_timeout = max(1, int(os.getenv("DB_CONNECT_TIMEOUT_SECONDS", "5")))
-    statement_timeout_ms = max(0, int(os.getenv("DB_STATEMENT_TIMEOUT_MS", "30000")))
-    lock_timeout_ms = max(0, int(os.getenv("DB_LOCK_TIMEOUT_MS", "5000")))
-    options = str(url.query.get("options", "")).strip()
+    if settings is None:
+        database_settings = load_settings().database
+    elif isinstance(settings, Settings):
+        database_settings = settings.database
+    else:
+        database_settings = settings
+    raw_options = url.query.get("options", "")
+    if isinstance(raw_options, (tuple, list)):
+        options = " ".join(str(option) for option in raw_options).strip()
+    else:
+        options = str(raw_options).strip()
     timeout_options = (
-        f"-c statement_timeout={statement_timeout_ms} -c lock_timeout={lock_timeout_ms}"
+        f"-c statement_timeout={database_settings.statement_timeout_ms} "
+        f"-c lock_timeout={database_settings.lock_timeout_ms} "
+        "-c idle_in_transaction_session_timeout="
+        f"{database_settings.idle_in_transaction_timeout_ms}"
     )
     return {
-        "connect_timeout": connect_timeout,
+        "connect_timeout": database_settings.connect_timeout_seconds,
         "options": f"{options} {timeout_options}".strip(),
     }
 
@@ -39,7 +59,7 @@ def build_engine_connect_args(database_url: str) -> dict[str, object]:
 engine = create_engine(
     DATABASE_URL,
     **_engine_kwargs,
-    connect_args=build_engine_connect_args(DATABASE_URL),
+    connect_args=build_engine_connect_args(DATABASE_URL, _db_settings),
 )
 
 SessionLocal = sessionmaker(
