@@ -55,6 +55,8 @@ class ConsoleAttemptItem(BaseModel):
     error_code: DeliveryErrorCode | None
     duration_ms: int | None
     next_retry_at: datetime | None
+    ordering_key: str | None = None
+    ordering_released_at: datetime | None = None
 
 
 class ConsoleAttemptPage(BaseModel):
@@ -176,7 +178,14 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
 
         cursor_payload = _decode(cursor) if cursor is not None else None
 
-        query = select(DeliveryAttempt, Event.event_type, Event.status, Event.request_id).join(
+        query = select(
+            DeliveryAttempt,
+            Event.event_type,
+            Event.status,
+            Event.request_id,
+            Event.ordering_key,
+            Event.ordering_released_at,
+        ).join(
             Event, DeliveryAttempt.event_id == Event.id
         )
         count_query = select(func.count()).select_from(DeliveryAttempt)
@@ -215,7 +224,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
 
         next_cursor = None
         if has_more and page_rows:
-            last_attempt, _, _, _ = page_rows[-1]
+            last_attempt, *_ = page_rows[-1]
             next_cursor = base64.urlsafe_b64encode(
                 json.dumps(
                     {
@@ -249,8 +258,10 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
                     error_code=attempt.error_code,
                     duration_ms=attempt.duration_ms,
                     next_retry_at=attempt.next_retry_at,
+                    ordering_key=ordering_key,
+                    ordering_released_at=ordering_released_at,
                 )
-                for attempt, event_type, event_status, request_id in page_rows
+                for attempt, event_type, event_status, request_id, ordering_key, ordering_released_at in page_rows
             ],
             total=total,
             limit=limit,

@@ -347,9 +347,9 @@ Activating an older version again is allowed, although it can reject payloads
 that a newer version accepted.
 
 Migration `0007_event_schema_registry.sql` adds the registry tables and two
-nullable columns on `events`. Existing events keep both empty. Run
-`python -m app.db.migrate` before starting the new version. Adding the
-constraints locks `events` while PostgreSQL checks the existing rows.
+nullable columns on `events`. Migration `0008_delivery_ordering.sql` adds
+ordering metadata and its queue index. Run `python -m app.db.migrate` before
+starting the new version.
 
 ### Event inspection and replay
 
@@ -360,6 +360,7 @@ constraints locks `events` while PostgreSQL checks the existing rows.
 | `GET` | `/v1/events/{event_id}` | Inspect an event and its payload |
 | `GET` | `/v1/events/{event_id}/attempts` | Inspect delivery attempt history |
 | `POST` | `/v1/events/{event_id}/replay` | Create a new event using the original type and payload |
+| `POST` | `/v1/events/{event_id}/ordering/release` | Explicitly release a failed ordering head |
 | `GET` | `/v1/audit-logs` | Read security audit entries with bounded pagination and filters |
 
 The audit log records event replay operations in the same transaction as the
@@ -648,7 +649,8 @@ Deleting an event also deletes its delivery attempts. Its idempotency key is
 kept for the same retention period and becomes reusable when the event is
 deleted; clients should avoid reusing keys inside that period. Set
 `EVENT_RETENTION_DAYS=0` to disable cleanup. This feature adds no schema
-migration.
+migration. Failed events with an unreleased ordering key are retained because
+they block later deliveries until an operator releases the head.
 
 ### Install dependencies
 
@@ -763,6 +765,29 @@ RelayGrid committed the result can cause a duplicate attempt.
 The worker supports bounded concurrent deliveries through
 `WORKER_CONCURRENCY` (default `4`). Each claimed row is locked and committed
 before any outbound network request begins.
+
+An event may set `ordering_key` to a 1-255 character ASCII identifier matching
+`[A-Za-z0-9._:-]+`. Within the configured delivery destination and a key, RelayGrid
+claims only the earliest event until it is delivered. Processing, retrying, and
+failed predecessors block later events; distinct keys and events without a key
+remain eligible concurrently. The order is the serialized acceptance order,
+stored by increasing event timestamps. This guarantee is per destination and key,
+not global, and does not make HTTP delivery exactly once.
+
+A failed ordered head blocks its group indefinitely. An operator can explicitly
+release only the failed head with
+`POST /v1/events/{event_id}/ordering/release`. The action is recorded in the
+audit log, preserves the failed event and its attempt history, and allows later
+events in that group to proceed. Releasing a failed event is an explicit decision
+to let later events overtake that permanently failed delivery. Event and attempt
+inspection responses expose the ordering key and release timestamp; the release
+response contains no event payload.
+
+Compare PostgreSQL queue-claim throughput for unordered events, many ordered
+groups, and one ordered group with
+`TEST_DATABASE_URL=postgresql://... python scripts/benchmark_ordering.py`.
+The script creates and drops an isolated schema and reports claims per second
+and throughput ratios.
 
 ## Delivery Signatures
 
