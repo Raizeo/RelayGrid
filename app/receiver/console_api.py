@@ -51,6 +51,7 @@ class ConsoleAttemptItem(BaseModel):
     started_at: datetime
     completed_at: datetime | None
     response_status: int | None
+    response_headers: dict[str, str] | None
     error: str | None
     error_code: DeliveryErrorCode | None
     duration_ms: int | None
@@ -245,6 +246,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
                     started_at=attempt.started_at,
                     completed_at=attempt.completed_at,
                     response_status=attempt.response_status,
+                    response_headers=attempt.response_headers,
                     error=attempt.error,
                     error_code=attempt.error_code,
                     duration_ms=attempt.duration_ms,

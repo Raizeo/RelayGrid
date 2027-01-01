@@ -117,6 +117,9 @@ class DeliveryAttempt(Base):
     started_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     completed_at = mapped_column(DateTime(timezone=True), nullable=True)
     response_status = mapped_column(Integer, nullable=True)
+    response_headers = mapped_column(
+        JSON(none_as_null=True).with_variant(JSONB(none_as_null=True), "postgresql"), nullable=True
+    )
     error = mapped_column(Text, nullable=True)
     error_code = mapped_column(String(32), nullable=True)
     duration_ms = mapped_column(Integer, nullable=True)

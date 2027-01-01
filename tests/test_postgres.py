@@ -404,6 +404,24 @@ def test_ready_returns_503_when_delivery_attempts_table_missing(postgres, monkey
         receiver.app.dependency_overrides.pop(receiver.get_db, None)
 
 
+def test_ready_returns_503_when_response_headers_column_missing(postgres, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
+
+    def get_test_db():
+        with postgres() as db:
+            yield db
+
+    monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
+    with TestClient(receiver.app) as client:
+        assert client.get("/ready").status_code == 200
+        with postgres.kw["bind"].begin() as connection:
+            connection.execute(text("ALTER TABLE delivery_attempts DROP COLUMN response_headers"))
+        assert client.get("/ready").status_code == 503
+
+
 def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
     from app.db.database import build_engine_connect_args
 
@@ -803,7 +821,7 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == [version for version in migration_versions() if version >= "0007"]
 
     with engine.connect() as connection:
         row = connection.execute(
@@ -943,3 +961,72 @@ def test_duplicate_delivery_crash_window_against_real_destination(postgres, monk
         server.server_close()
         server_thread.join(timeout=5)
         assert not server_thread.is_alive()
+
+
+def test_response_headers_migration_keeps_old_attempts_as_null(postgres_url, migrate, tmp_path):
+    migration_dir = Path(__file__).resolve().parents[1] / "migrations"
+    for path in migration_dir.glob("*.sql"):
+        if path.name < "0011":
+            (tmp_path / path.name).write_text(path.read_text())
+    migrate(migration_dir=tmp_path)
+    event_id, attempt_id = uuid4(), uuid4()
+    engine = create_engine(postgres_url)
+    with engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO events (id, event_type, payload) VALUES (:id, 'old', '{}')"), {"id": event_id}
+        )
+        connection.execute(
+            text(
+                "INSERT INTO delivery_attempts (id, event_id, attempt_number, status, started_at, completed_at, "
+                "response_status) VALUES (:id, :event_id, 1, 'failed', now(), now(), 503)"
+            ),
+            {"id": attempt_id, "event_id": event_id},
+        )
+
+    applied = migrate()
+
+    assert "0011_response_headers.sql" in applied
+    with sessionmaker(bind=engine)() as db:
+        assert db.scalar(
+            text("SELECT response_headers IS NULL FROM delivery_attempts WHERE id = :id"), {"id": attempt_id}
+        )
+        attempt = db.get(DeliveryAttempt, attempt_id)
+        assert attempt.response_headers is None
+        assert attempt.response_status == 503
+    engine.dispose()
+
+
+def test_response_headers_migration_is_adopted_when_the_column_exists(postgres_url, migrate):
+    migrate()
+    engine = create_engine(postgres_url)
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE schema_migrations"))
+
+    applied = migrate()
+
+    assert "0011_response_headers.sql" not in applied
+    with engine.connect() as connection:
+        versions = connection.execute(text("SELECT version FROM schema_migrations")).scalars().all()
+    engine.dispose()
+    assert "0011_response_headers.sql" in versions
+
+
+def test_response_headers_round_trip_and_none_is_sql_null(postgres):
+    (event_id,) = add_events(postgres, 1)
+    saved = {"server": "caf\u00e9 \"quoted\"", "retry-after": "30"}
+    with postgres() as db:
+        db.add_all(
+            [
+                DeliveryAttempt(event_id=event_id, attempt_number=1, response_headers=saved),
+                DeliveryAttempt(event_id=event_id, attempt_number=2, response_headers=None),
+            ]
+        )
+        db.commit()
+
+    with postgres() as db:
+        attempts = db.scalars(select(DeliveryAttempt).order_by(DeliveryAttempt.attempt_number)).all()
+        assert [attempt.response_headers for attempt in attempts] == [saved, None]
+        types = db.execute(
+            text("SELECT jsonb_typeof(response_headers) FROM delivery_attempts ORDER BY attempt_number")
+        ).scalars().all()
+        assert types == ["object", None]

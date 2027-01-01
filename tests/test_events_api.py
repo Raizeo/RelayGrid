@@ -98,6 +98,29 @@ def test_error_codes_are_exposed_in_event_and_attempt_api_responses(client, monk
     assert console_attempts.json()["items"][0]["error_code"] == "http_5xx_server"
 
 
+def test_response_headers_are_exposed_by_both_attempt_endpoints(client, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    created = client.post("/v1/events", json={"event_type": "order.created", "payload": {"id": "ord_1"}})
+    attempts_url = f"/v1/events/{created.json()['id']}/attempts"
+    claimed = worker.claim_events()
+
+    def returned():
+        return [
+            client.get(attempts_url).json()[0]["response_headers"],
+            client.get("/v1/attempts").json()["items"][0]["response_headers"],
+        ]
+
+    assert returned() == [None, None]
+
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(503, headers={"Retry-After": "30", "Set-Cookie": "session=secret"})
+    )
+    with httpx.Client(transport=transport) as delivery_client:
+        worker.deliver_event(*claimed[0], client=delivery_client)
+
+    assert returned() == [{"retry-after": "30"}, {"retry-after": "30"}]
+
+
 def test_idempotency_key_returns_existing_event(database):
     body = receiver.EventCreate(event_type="order.created", payload={"id": "ord_1", "amount": 100})
     reordered = receiver.EventCreate(event_type=" order.created ", payload={"amount": 100, "id": "ord_1"})

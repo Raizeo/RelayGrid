@@ -571,6 +571,66 @@ def test_slow_response_headers_timeout_is_retryable(database, monkeypatch):
         assert "ReadTimeout" in attempt.error
 
 
+@pytest.mark.parametrize(
+    ("status_code", "expected_status", "expected_code"),
+    [
+        (200, "delivered", None),
+        (429, "retry_scheduled", "http_429_rate_limited"),
+        (503, "retry_scheduled", "http_5xx_server"),
+    ],
+)
+def test_response_headers_are_saved_without_changing_the_outcome(
+    database, monkeypatch, caplog, status_code, expected_status, expected_code
+):
+    fixed_now = datetime(2027, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(worker, "retry_delay", lambda _attempt: 5.0)
+    monkeypatch.setattr(worker, "_db_now", lambda _db: fixed_now)
+    event_id = make_event(database)
+    claimed = worker.claim_events(now=fixed_now)
+    headers = {"Retry-After": "120", "X-Request-ID": "HEADER_MARKER", "Set-Cookie": "session=secret"}
+    transport = httpx.MockTransport(lambda _request: httpx.Response(status_code, headers=headers))
+    with caplog.at_level(logging.DEBUG), httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
+        assert attempt.response_headers == {"retry-after": "120", "x-request-id": "HEADER_MARKER"}
+        assert attempt.response_status == status_code
+        assert attempt.status == event.status == expected_status
+        assert attempt.error_code == event.error_code == expected_code
+        if expected_status == "delivered":
+            assert event.next_attempt_at is None
+        else:
+            assert worker.aware_utc(event.next_attempt_at) == fixed_now + timedelta(seconds=120)
+    assert "HEADER_MARKER" not in caplog.text
+    assert all("HEADER_MARKER" not in str(record.__dict__) for record in caplog.records)
+
+
+def test_response_headers_are_null_on_timeout(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+    event_id = make_event(database)
+    claimed = worker.claim_events()
+
+    def timeout_handler(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(timeout_handler)) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    with database() as db:
+        attempt = db.scalar(
+            select(DeliveryAttempt).where(
+                DeliveryAttempt.event_id == event_id, DeliveryAttempt.response_headers.is_(None)
+            )
+        )
+        assert attempt is not None
+        assert attempt.status == "retry_scheduled"
+
+
 def test_small_response_is_drained_for_reuse_and_oversized_closes_without_leak(database, monkeypatch):
     monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
     monkeypatch.setattr(worker, "DELIVERY_MAX_RESPONSE_BYTES", 256)

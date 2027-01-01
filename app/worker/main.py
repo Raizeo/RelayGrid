@@ -30,6 +30,7 @@ from app.delivery.network_policy import (
     SSRFProtectedTransport,
     build_delivery_ssl_context,
 )
+from app.delivery.response_headers import capture_response_headers
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
@@ -467,6 +468,7 @@ def send_and_record(
     client = client or build_delivery_client()
     started = time.monotonic()
     response_status: int | None = None
+    response_headers: dict[str, str] | None = None
     retry_after_header: str | None = None
     error: str | None = None
     error_code: DeliveryErrorCode | None = None
@@ -480,6 +482,7 @@ def send_and_record(
     try:
         with client.stream("POST", DELIVERY_URL, content=body, headers=headers) as response:
             response_status = response.status_code
+            response_headers = capture_response_headers(response)
             error_code = classify_delivery_failure(status_code=response_status)
             if 200 <= response.status_code < 300:
                 retryable = False
@@ -517,6 +520,7 @@ def send_and_record(
         completed_at = max(now, aware_utc(attempt.started_at))
         attempt.completed_at = completed_at
         attempt.response_status = response_status
+        attempt.response_headers = response_headers
         attempt.error = error
         attempt.error_code = error_code
         attempt.duration_ms = duration_ms
