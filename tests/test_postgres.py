@@ -6,11 +6,9 @@ from threading import Barrier, Event as Signal
 from uuid import uuid4
 
 import pytest
-from fastapi import Response
 from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
-from starlette.requests import Request
 
 from app.db.database import Base
 from app.db.models import (
@@ -348,26 +346,47 @@ def test_an_expired_lease_is_taken_over_once(postgres, monkeypatch):
         assert [(attempt.attempt_number, attempt.status) for attempt in attempts] == [(1, "interrupted"), (2, "processing")]
 
 
-def test_two_requests_with_one_idempotency_key_store_one_event(postgres):
-    """Neither of the two finds an event, because both look before the other one commits."""
-    both_looked = Barrier(2)
-    event.listen(postgres, "before_commit", lambda _session: both_looked.wait(10))
-    body = receiver.EventCreate(event_type="order.created", payload={"id": "ord_1"})
+def post_events_concurrently(client, postgres, key, bodies):
+    """Force every HTTP request past its initial lookup before any INSERT commits."""
+    both_looked = Barrier(len(bodies))
 
-    def post(_):
-        response = Response(status_code=202)  # what the route sets, a duplicate changes it
-        request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
-        with postgres() as db:
-            stored = receiver.create_event(body, request, response, idempotency_key="order-1", db=db, _=None)
-        return stored.id, response.status_code
+    def wait_before_commit(_session):
+        both_looked.wait(10)
 
-    with ThreadPoolExecutor(2) as pool:
-        (first, first_code), (second, second_code) = pool.map(post, range(2))
+    def post(index_body):
+        index, body = index_body
+        request_id = f"race-{index}"
+        response = client.post(
+            "/v1/events",
+            headers={"Idempotency-Key": key, "X-Request-ID": request_id},
+            json=body,
+        )
+        assert response.headers["X-Request-ID"] == request_id
+        return response
 
-    assert first == second
-    assert sorted((first_code, second_code)) == [200, 202]
+    event.listen(postgres, "before_commit", wait_before_commit)
+    try:
+        with ThreadPoolExecutor(len(bodies)) as pool:
+            return list(pool.map(post, enumerate(bodies)))
+    finally:
+        event.remove(postgres, "before_commit", wait_before_commit)
+
+
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+@pytest.mark.parametrize("request_count", [2, 3, 4])
+def test_concurrent_identical_idempotent_requests_store_one_event(client, postgres, request_count):
+    body = {"event_type": "order.created", "payload": {"id": "ord_1"}}
+    responses = post_events_concurrently(client, postgres, "order-1", [body] * request_count)
+
+    # One INSERT succeeds; all other requests recover from the real uniqueness race.
+    assert sorted(response.status_code for response in responses) == [200] * (request_count - 1) + [202]
+    response_ids = {response.json()["id"] for response in responses}
     with postgres() as db:
-        assert db.scalar(select(func.count()).select_from(Event)) == 1
+        stored = db.scalars(select(Event)).one()
+        assert response_ids == {str(stored.id)}
+        assert stored.idempotency_key == "order-1"
+        assert stored.event_type == body["event_type"]
+        assert stored.payload == body["payload"]
 
 
 def test_ready_returns_503_when_delivery_attempts_table_missing(postgres, monkeypatch):
@@ -408,32 +427,40 @@ def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
         engine.dispose()
 
 
-def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(postgres):
-    from fastapi import HTTPException
-
-    both_looked = Barrier(2)
-    event.listen(postgres, "before_commit", lambda _session: both_looked.wait(10))
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+@pytest.mark.parametrize("request_count", [2, 3, 4])
+def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(
+    client, postgres, request_count, caplog
+):
     bodies = [
-        receiver.EventCreate(event_type="order.created", payload={"id": "ord_1"}),
-        receiver.EventCreate(event_type="order.created", payload={"id": "ord_2"}),
+        {"event_type": "order.created", "payload": {"id": f"synthetic-private-payload-{index}"}}
+        for index in range(request_count)
     ]
+    responses = post_events_concurrently(client, postgres, "conflict-race", bodies)
 
-    def post(body):
-        response = Response(status_code=202)
-        request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
-        with postgres() as db:
-            try:
-                receiver.create_event(body, request, response, idempotency_key="conflict-race", db=db, _=None)
-                return response.status_code
-            except HTTPException as exc:
-                return exc.status_code
-
-    with ThreadPoolExecutor(2) as pool:
-        codes = list(pool.map(post, bodies))
-
-    assert sorted(codes) == [202, 409]
+    assert sorted(response.status_code for response in responses) == [202] + [409] * (request_count - 1)
+    winner_index = next(index for index, response in enumerate(responses) if response.status_code == 202)
+    winner = responses[winner_index]
     with postgres() as db:
-        assert db.scalar(select(func.count()).select_from(Event)) == 1
+        stored = db.scalars(select(Event)).one()
+        assert str(stored.id) == winner.json()["id"]
+        assert stored.idempotency_key == "conflict-race"
+        assert stored.event_type == bodies[winner_index]["event_type"]
+        assert stored.payload == bodies[winner_index]["payload"]
+
+    for response in responses:
+        if response.status_code == 409:
+            assert response.json() == {
+                "error": {
+                    "code": "conflict",
+                    "message": "Idempotency key already used with a different event payload",
+                    "request_id": response.headers["X-Request-ID"],
+                }
+            }
+            for body in bodies:
+                assert body["payload"]["id"] not in response.text
+    for body in bodies:
+        assert body["payload"]["id"] not in caplog.text
 
 
 def test_retention_cleanup_deletes_no_more_than_configured_batch(postgres, monkeypatch):
