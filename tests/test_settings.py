@@ -47,6 +47,30 @@ def test_defaults_with_database_url():
     assert settings.metrics_enabled is True
 
 
+def test_metrics_access_defaults_to_public():
+    assert load_settings(env=_base_env()).api.metrics_access == "public"
+
+
+def test_metrics_access_disabled_and_api_key_modes():
+    assert load_settings(env=_base_env(METRICS_ACCESS="disabled")).api.metrics_access == "disabled"
+    settings = load_settings(
+        env=_base_env(METRICS_ACCESS="api_key", RELAYGRID_API_KEY="metrics-secret")
+    )
+    assert settings.api.metrics_access == "api_key"
+
+
+def test_metrics_access_api_key_mode_requires_a_key():
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(METRICS_ACCESS="api_key"))
+    assert "METRICS_ACCESS" in str(exc_info.value)
+
+
+def test_metrics_access_rejects_unknown_values():
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(METRICS_ACCESS="internal"))
+    assert "METRICS_ACCESS" in str(exc_info.value)
+
+
 def test_env_example_preserves_valid_defaults():
     env_example = Path(__file__).resolve().parents[1] / ".env.example"
     parsed: dict[str, str] = {}

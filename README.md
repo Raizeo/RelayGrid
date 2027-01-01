@@ -468,7 +468,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `DB_POOL_RECYCLE_SECONDS` | `1800` | integer `>= 0` | SQLAlchemy connection recycle (seconds) |
 | `LOG_LEVEL` | `INFO` | `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET` | API and worker structured logs |
 
-All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
+All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `METRICS_ACCESS`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
 
 ### Terminal event retention
 
@@ -651,10 +651,10 @@ RelayGrid exposes Prometheus-compatible text metrics (`text/plain; version=0.0.4
 
 | Process | Default Local URL | Container Address | Configuration |
 |---|---|---|---|
-| API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`) |
+| API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`), `METRICS_ACCESS` (`public` by default; `api_key` requires the `X-API-Key` credential, `disabled` returns a non-revealing `404`) |
 | Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server), `QUEUE_METRICS_REFRESH_SECONDS` (`15` by default) |
 
-Both `/metrics` endpoints are unauthenticated, including when `RELAYGRID_API_KEY` protects the API routes. Expose them only on trusted or internal networks; the Compose host bindings default to loopback, while the worker endpoint is also reachable by containers on the Compose network. Restrict access with network policy, firewall rules, or a private scrape network when deploying outside this local setup.
+By default both `/metrics` endpoints are unauthenticated, including when `RELAYGRID_API_KEY` protects the API routes. The API endpoint honors `METRICS_ACCESS`: `public` (default) serves anyone, `api_key` requires the `X-API-Key` credential, and `disabled` returns a non-revealing `404` — while `/health` and `/ready` stay public in every mode. The worker endpoint has no equivalent setting. Expose both only on trusted or internal networks (or scrape the API with its credential); the Compose host bindings default to loopback, while the worker endpoint is also reachable by containers on the Compose network. Restrict access with network policy, firewall rules, or a private scrape network when deploying outside this local setup.
 
 Example `prometheus.yml` scrape configuration:
 

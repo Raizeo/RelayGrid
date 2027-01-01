@@ -31,6 +31,7 @@ from app.metrics import (
     EVENTS_REPLAYED_TOTAL,
     HTTP_REQUESTS_TOTAL,
     HTTP_REQUEST_DURATION_SECONDS,
+    metrics_access_mode,
     metrics_enabled,
     render_metrics,
 )
@@ -449,9 +450,22 @@ def readiness_check(db: Session = Depends(get_db)):
 
 
 @app.get("/metrics")
-def metrics_endpoint():
+def metrics_endpoint(x_api_key: str | None = Header(default=None)):
+    # Denied requests get the same non-revealing 404 as an unknown route:
+    # no metrics content and no hint that the endpoint exists.
     if not metrics_enabled():
-        raise HTTPException(status_code=404, detail="Metrics disabled")
+        raise HTTPException(status_code=404, detail="Not Found")
+    mode = metrics_access_mode()
+    if mode == "disabled":
+        raise HTTPException(status_code=404, detail="Not Found")
+    if mode == "api_key":
+        expected = (os.getenv("RELAYGRID_API_KEY") or "").strip()
+        if (
+            not expected
+            or x_api_key is None
+            or not hmac.compare_digest(x_api_key.encode("utf-8"), expected.encode("utf-8"))
+        ):
+            raise HTTPException(status_code=404, detail="Not Found")
     payload, content_type = render_metrics()
     return Response(content=payload, media_type=content_type)
 

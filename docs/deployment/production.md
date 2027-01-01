@@ -46,6 +46,7 @@ RelayGrid automatically normalizes PaaS `postgres://` and `postgresql://` connec
 | `ENABLE_TEST_WEBHOOK` | `false` | Disables dev sink route `POST /webhooks/test` (`404`) |
 | `RELAYGRID_CORS_ORIGINS` | `https://relaygrid-frontend.vercel.app` | Exact HTTPS origins only (comma-separated); never `*` |
 | `METRICS_ENABLED` | `true` | Restrict `/metrics` at network/proxy layer; do not expose publicly |
+| `METRICS_ACCESS` | `public` | API `/metrics` policy: `public`, `api_key` (requires `RELAYGRID_API_KEY`; unauthenticated scrapes get a non-revealing `404`), or `disabled` (always `404`). `/health` and `/ready` stay public in every mode |
 
 ### Background Worker (`relaygrid-worker`)
 
@@ -133,5 +134,5 @@ The repository cannot provision external accounts or secrets autonomously. To co
    - **Render:** Connect the repo in Render → *New Blueprint* → select `render.yaml` → approve billing/plan → supply `DELIVERY_URL` → copy the generated `relaygrid-api` HTTPS URL and `RELAYGRID_API_KEY`.
    - **VPS:** Provision a Linux host with Docker + Caddy/Nginx TLS, copy `infrastructure/production/.env.production.example` to `.env.production`, fill in secrets and `DELIVERY_URL`, and run `docker compose -f infrastructure/production/docker-compose.prod.yml --env-file infrastructure/production/.env.production up -d --build`.
 2. **Configure Vercel:** Set `NEXT_PUBLIC_RELAYGRID_API_URL` to the real HTTPS API URL under *Project → Settings → Environment Variables → Production*, then trigger a redeploy.
-3. **Restrict `/metrics` & rotate secrets:** Block public access to `/metrics` at your ingress/firewall and store `RELAYGRID_API_KEY` in a password manager.
+3. **Restrict `/metrics` & rotate secrets:** Block public access to `/metrics` at your ingress/firewall — or set `METRICS_ACCESS=api_key`/`disabled` on the API service so unauthenticated requests receive a non-revealing `404` (validate with `METRICS_ACCESS=... ./scripts/verify_production.sh`) — and store `RELAYGRID_API_KEY` in a password manager.
 4. **Long-term auth hardening:** Prioritize issue `#40` (server-side Next.js proxy boundary) so operators do not paste `RELAYGRID_API_KEY` into the browser console.

@@ -5,8 +5,14 @@ set -euo pipefail
 # Usage:
 #   API_URL="https://api.example.com" \
 #   FRONTEND_ORIGIN="https://relaygrid-frontend.vercel.app" \
+#   METRICS_ACCESS="api_key" \
 #   RELAYGRID_API_KEY="..." \
 #   ./scripts/verify_production.sh
+#
+# METRICS_ACCESS is the operator's intended /metrics exposure policy
+# (public | api_key | disabled, default public). The checks below assert the
+# deployment matches it, so accidental public exposure fails loudly while
+# intentional public exposure is reported as such.
 
 API_URL="${API_URL:-}"
 FRONTEND_ORIGIN="${FRONTEND_ORIGIN:-https://relaygrid-frontend.vercel.app}"
@@ -36,6 +42,29 @@ check_status() {
 
 check_status "GET /health" "200" "${API_URL}/health"
 check_status "GET /ready" "200" "${API_URL}/ready"
+
+METRICS_ACCESS="${METRICS_ACCESS:-public}"
+case "${METRICS_ACCESS}" in
+  public)
+    check_status "GET /metrics (intentionally public, METRICS_ACCESS=${METRICS_ACCESS})" "200" "${API_URL}/metrics"
+    ;;
+  disabled)
+    check_status "GET /metrics (disabled, METRICS_ACCESS=${METRICS_ACCESS})" "404" "${API_URL}/metrics"
+    ;;
+  api_key)
+    check_status "Unauthenticated GET /metrics (METRICS_ACCESS=api_key)" "404" "${API_URL}/metrics"
+    if [[ -n "${RELAYGRID_API_KEY:-}" ]]; then
+      check_status "Authenticated GET /metrics (METRICS_ACCESS=api_key)" "200" \
+        -H "X-API-Key: ${RELAYGRID_API_KEY}" "${API_URL}/metrics"
+    else
+      echo "SKIP: Set RELAYGRID_API_KEY to verify authenticated /metrics access."
+    fi
+    ;;
+  *)
+    echo "ERROR: METRICS_ACCESS must be public, api_key, or disabled (got '${METRICS_ACCESS}')" >&2
+    exit 1
+    ;;
+esac
 check_status "Unauthenticated GET /v1/events (fail-closed)" "401" "${API_URL}/v1/events"
 check_status "Disabled dev sink POST /webhooks/test" "404" \
   -X POST -H "Content-Type: application/json" -d '{}' "${API_URL}/webhooks/test"

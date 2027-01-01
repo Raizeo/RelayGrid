@@ -7,6 +7,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -17,6 +18,7 @@ from app.delivery.network_policy import AllowlistEntry, NetworkPolicyError
 VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"})
 TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+METRICS_ACCESS_VALUES = frozenset({"public", "api_key", "disabled"})
 
 
 class SettingsError(ValueError):
@@ -38,6 +40,7 @@ class ApiSettings:
     """HTTP API receiver settings."""
 
     api_key: str | None = None
+    metrics_access: Literal["public", "api_key", "disabled"] = "public"
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
 
@@ -148,6 +151,16 @@ def parse_bool_str(raw: str | None, *, name: str, default: bool) -> bool:
     raise SettingsError(f"{name} must be a boolean (true/false, 1/0, yes/no, on/off)")
 
 
+def parse_metrics_access(raw: str | None, *, name: str = "METRICS_ACCESS", default: str = "public") -> str:
+    """Parse the /metrics exposure policy with explicit validation."""
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized not in METRICS_ACCESS_VALUES:
+        raise SettingsError(f"{name} must be one of api_key, disabled, public")
+    return normalized
+
+
 def _parse_http_url(env: Mapping[str, str], name: str, default: str) -> str:
     raw = env.get(name)
     value = default if raw is None else raw.strip()
@@ -251,8 +264,12 @@ def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
 def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
     raw_key = env.get("RELAYGRID_API_KEY")
     api_key = raw_key if raw_key else None
+    metrics_access = parse_metrics_access(env.get("METRICS_ACCESS"))
+    if metrics_access == "api_key" and not (api_key and api_key.strip()):
+        raise SettingsError("METRICS_ACCESS=api_key requires RELAYGRID_API_KEY to be configured")
     return ApiSettings(
         api_key=api_key,
+        metrics_access=metrics_access,
         cors_origins=_parse_cors_origins(env),
         max_event_payload_bytes=_parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024),
     )
