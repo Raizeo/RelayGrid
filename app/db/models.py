@@ -34,7 +34,7 @@ class Event(Base):
             "event_type",
             "created_at",
             "id",
-            postgresql_where=text("status IN ('pending', 'retry_scheduled')"),
+            postgresql_where=text("status = 'pending' OR status = 'retry_scheduled'"),
         ),
         CheckConstraint("(schema_id IS NULL) = (schema_version IS NULL)", name="ck_events_schema_pair"),
         ForeignKeyConstraint(
