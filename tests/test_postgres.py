@@ -447,3 +447,85 @@ def test_claim_events_uses_postgres_clock_not_skewed_python_clock(postgres, monk
     assert worker.claim_events() == []
     with postgres() as db:
         assert db.get(Event, event_id).status == "processing"
+
+
+def add_event_types(factory, counts):
+    """One backlog per event type, each older than the next one."""
+    start = datetime.now(timezone.utc) - timedelta(hours=1)
+    with factory() as db:
+        names = [name for name, count in counts.items() for _ in range(count)]
+        events = [
+            Event(event_type=name, payload={}, created_at=start + timedelta(milliseconds=n))
+            for n, name in enumerate(names)
+        ]
+        db.add_all(events)
+        db.commit()
+        return {event.id: event.event_type for event in events}
+
+
+def test_concurrent_workers_claim_a_skewed_backlog_once_and_fairly(postgres, monkeypatch):
+    monkeypatch.setattr(worker, "_fair_cursor", None)
+    group_of = add_event_types(postgres, {"noisy": 500, "small": 5, "other": 30})
+    start = Barrier(6)
+
+    def work(_):
+        start.wait(10)
+        claims = []
+        while batch := worker.claim_events(batch_size=4):
+            claims += batch
+        return claims
+
+    with ThreadPoolExecutor(6) as pool:
+        claims = [claim for batch in pool.map(work, range(6)) for claim in batch]
+    # A worker gives up when it finds only locked rows, so take what is left over.
+    while batch := worker.claim_events(batch_size=4):
+        claims += batch
+
+    assert len(claims) == len(group_of) == 535
+    assert {event_id for event_id, _ in claims} == set(group_of)
+    with postgres() as db:
+        assert set(db.scalars(select(Event.attempts))) == {1}
+        assert db.scalar(select(func.count()).select_from(DeliveryAttempt)) == 535
+
+
+def test_a_worker_takes_the_next_events_of_an_event_type_that_another_one_is_claiming(postgres, monkeypatch):
+    monkeypatch.setattr(worker, "_fair_cursor", None)
+    group_of = add_event_types(postgres, {"noisy": 10, "small": 2})
+    claimed, finished = Signal(), Signal()
+
+    def stop_before_commit(_session):
+        if not claimed.is_set():
+            claimed.set()
+            assert finished.wait(10)
+
+    event.listen(postgres, "before_commit", stop_before_commit)
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(worker.claim_events, batch_size=4)
+        assert claimed.wait(10)
+        try:
+            second = worker.claim_events(batch_size=4)
+        finally:
+            finished.set()
+        first = first.result(10)
+
+    assert sorted(group_of[event_id] for event_id, _ in first) == ["noisy"] * 2 + ["small"] * 2
+    assert [group_of[event_id] for event_id, _ in second] == ["noisy"] * 4
+    assert not {event_id for event_id, _ in first} & {event_id for event_id, _ in second}
+
+
+def test_small_event_type_claim_rounds_with_several_workers(postgres, monkeypatch):
+    """Workers take rounds in turn, each with its own cursor, as separate replicas would."""
+    group_of = add_event_types(postgres, {"noisy": 500, "small": 40})
+    cursors = [None, None, None]
+    rounds_of_small = []
+    for round_index in range(1, 61):
+        replica = round_index % 3
+        monkeypatch.setattr(worker, "_fair_cursor", cursors[replica])
+        claimed = worker.claim_events(batch_size=4)
+        cursors[replica] = worker._fair_cursor
+        rounds_of_small += [round_index] * sum(group_of[event_id] == "small" for event_id, _ in claimed)
+
+    ordered = sorted(rounds_of_small)
+    assert len(ordered) == 40
+    assert ordered[int(0.95 * len(ordered)) - 1] <= 19  # p95 claim round
+    assert ordered[-1] <= 20

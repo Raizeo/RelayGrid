@@ -9,7 +9,7 @@ RelayGrid must durably persist accepted webhook events and allow multiple worker
 
 ## Decision
 
-Store events and delivery attempts in PostgreSQL and coordinate worker claims using transactional `SELECT ... FOR UPDATE SKIP LOCKED` queries ordered by `created_at, id`.
+Store events and delivery attempts in PostgreSQL and coordinate worker claims using transactional `SELECT ... FOR UPDATE SKIP LOCKED` queries. Expired leases are claimed first; the rest of a batch is shared between the event types with due events, each ordered by `created_at, id`.
 
 ## Alternatives Considered
 

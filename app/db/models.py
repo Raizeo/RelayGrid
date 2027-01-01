@@ -26,6 +26,16 @@ def utcnow() -> datetime:
 
 class Event(Base):
     __tablename__ = "events"
+    __table_args__ = (
+        # The due events of each group, oldest first, for fair claiming.
+        Index(
+            "ix_events_fair_queue",
+            "event_type",
+            "created_at",
+            "id",
+            postgresql_where=text("status IN ('pending', 'retry_scheduled')"),
+        ),
+    )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_type = mapped_column(String(255), nullable=False, index=True)

@@ -7,6 +7,7 @@ The project is currently under active development.
 ## [Unreleased]
 
 ### Added
+- Fair claiming: due events of different event types take turns, and expired leases are claimed first.
 - Initial FastAPI webhook ingestion endpoint.
 - PostgreSQL-backed event persistence.
 - SQLAlchemy database integration.

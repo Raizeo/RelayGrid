@@ -14,7 +14,7 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import bindparam, case, delete, func, or_, select
 
 from app import telemetry
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
@@ -92,6 +92,12 @@ logger = logging.getLogger("relaygrid.worker")
 stopping = threading.Event()
 _queue_metrics_refresh_lock = threading.Lock()
 _queue_metrics_last_refresh: float | None = None
+
+# What due events take turns by. There are no destinations or tenants yet (#13, #14),
+# so the event type stands in for them. The index in migration 0006 follows this column.
+FAIR_GROUP = Event.event_type
+# The last group this worker took a turn for, so that the next claim starts after it.
+_fair_cursor: str | None = None
 
 
 def aware_utc(value: datetime) -> datetime:
@@ -196,6 +202,80 @@ def parse_retry_after(header_value: str | None, now: datetime) -> datetime | Non
     return min(target, max_at)
 
 
+def _due(now: datetime):
+    # The statuses are written into the SQL, so that PostgreSQL can always match the partial index.
+    statuses = bindparam("due_statuses", ("pending", "retry_scheduled"), expanding=True, literal_execute=True)
+    return Event.status.in_(statuses) & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= now)
+
+
+def _due_group_pages(db, now: datetime, size: int):
+    """The groups that have due events, ``size`` at a time, starting after the cursor and wrapping once.
+
+    Each group is found by its own index lookup, so a long backlog is never read through.
+    """
+    start = _fair_cursor
+    page: list[str] = []
+    for lower, upper in ((start, None), (None, start)) if start is not None else ((None, None),):
+        while True:
+            # Ordering by the whole index key keeps PostgreSQL on the partial index, which has
+            # no delivered or failed rows to step over.
+            query = select(FAIR_GROUP).where(_due(now)).order_by(FAIR_GROUP, Event.created_at, Event.id).limit(1)
+            if lower is not None:
+                query = query.where(FAIR_GROUP > lower)
+            if upper is not None:
+                query = query.where(FAIR_GROUP <= upper)
+            lower = db.scalar(query)
+            if lower is None:
+                break
+            page.append(lower)
+            if len(page) == size:
+                yield page
+                page = []
+            if lower == upper:  # back where the cursor was
+                break
+    if page:
+        yield page
+
+
+def _lock_due_events(db, now: datetime, limit: int) -> list[Event]:
+    """Lock up to ``limit`` due events, shared evenly between the groups that have some.
+
+    Within a group the oldest goes first. A share that a group cannot use goes to the others.
+    Rows are only locked when they are claimed, so another worker can take the ones after them.
+    """
+    global _fair_cursor
+    taken: list[Event] = []
+    if limit <= 0:
+        return taken
+    for groups in _due_group_pages(db, now, limit):
+        while groups and len(taken) < limit:
+            share = -(-(limit - len(taken)) // len(groups))  # rounded up
+            unfinished = []
+            for position, group in enumerate(groups):
+                if len(taken) >= limit:
+                    break
+                # The second bound leaves something for the groups after this one.
+                wanted = min(share, -(-(limit - len(taken)) // (len(groups) - position)))
+                # The lock re-checks _due, so an event that another worker just claimed is left out.
+                query = select(Event).where(_due(now), FAIR_GROUP == group)
+                if taken:  # SKIP LOCKED does not skip the rows that this transaction has locked itself.
+                    query = query.where(Event.id.not_in([event.id for event in taken]))
+                events = db.scalars(
+                    query.order_by(Event.created_at, Event.id)
+                    .limit(wanted)
+                    .with_for_update(skip_locked=True)
+                ).all()
+                if events:
+                    taken += events
+                    _fair_cursor = group
+                if len(events) == wanted:
+                    unfinished.append(group)
+            groups = unfinished
+        if len(taken) >= limit:
+            break
+    return taken
+
+
 def claim_events(now: datetime | None = None, batch_size: int | None = None) -> list[tuple[UUID, UUID]]:
     """Claim due or lease-expired events and persist an in-flight attempt."""
     claimed: list[tuple[UUID, UUID]] = []
@@ -209,19 +289,18 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     with suppress_instrumentation(), SessionLocal() as db, db.begin():
         effective_now = aware_utc(now) if now is not None else _db_now(db)
         lease_cutoff = effective_now - timedelta(seconds=PROCESSING_LEASE)
-        candidates = db.scalars(
-            select(Event)
-            .where(
-                or_(
-                    (Event.status.in_(("pending", "retry_scheduled")))
-                    & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= effective_now),
-                    (Event.status == "processing") & (Event.processing_started_at <= lease_cutoff),
-                )
+        limit = batch_size or BATCH_SIZE
+        # Expired leases go first: a crashed worker's events must not queue behind a backlog.
+        candidates = list(
+            db.scalars(
+                select(Event)
+                .where(Event.status == "processing", Event.processing_started_at <= lease_cutoff)
+                .order_by(Event.processing_started_at, Event.id)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
             )
-            .order_by(Event.created_at, Event.id)
-            .limit(batch_size or BATCH_SIZE)
-            .with_for_update(skip_locked=True)
-        ).all()
+        )
+        candidates += _lock_due_events(db, effective_now, limit - len(candidates))
 
         for event in candidates:
             is_reclaimed = event.status == "processing"

@@ -79,6 +79,10 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
     if has_0001 and has_audit_logs and "0004_security_audit_log.sql" in available:
         adopted.add("0004_security_audit_log.sql")
 
+    has_fair_index = connection.execute("SELECT to_regclass('ix_events_fair_queue') IS NOT NULL").fetchone()
+    if has_0001 and has_fair_index[0] and "0006_fair_claim_index.sql" in available:
+        adopted.add("0006_fair_claim_index.sql")
+
     if adopted:
         with connection.transaction():
             for version in sorted(adopted):

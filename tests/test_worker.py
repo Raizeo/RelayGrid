@@ -530,3 +530,89 @@ def test_retry_after_shorter_than_backoff_keeps_backoff_and_ignores_terminal(dat
         bad_event = db.get(Event, bad_event_id)
         assert bad_event.status == "failed"
         assert bad_event.next_attempt_at is None
+
+
+def add_backlog(factory, groups):
+    """Queue the event types one after the other, so that each is older than the next."""
+    start = datetime.now(timezone.utc) - timedelta(hours=1)
+    with factory() as db:
+        events = [
+            Event(event_type=group, payload={}, created_at=start + timedelta(seconds=offset))
+            for offset, group in enumerate(group for group, count in groups.items() for _ in range(count))
+        ]
+        db.add_all(events)
+        db.commit()
+        return {event.id: event.event_type for event in events}
+
+
+def claimed_types(group_of, **kwargs):
+    return [group_of[event_id] for event_id, _attempt_id in worker.claim_events(**kwargs)]
+
+
+@pytest.mark.parametrize("batch_size", [1, 4, 10])
+def test_small_event_type_is_not_held_back_by_a_noisy_one(database, monkeypatch, batch_size):
+    monkeypatch.setattr(worker, "_fair_cursor", None)
+    group_of = add_backlog(database, {"noisy": 500, "small": 5})
+
+    rounds_of_small = []
+    for round_index in range(1, 21):
+        rounds_of_small += [round_index] * claimed_types(group_of, batch_size=batch_size).count("small")
+
+    # The nearest-rank p95 of five events is the fifth one, the same as the maximum.
+    assert len(rounds_of_small) == 5
+    assert max(rounds_of_small) <= {1: 10, 4: 3, 10: 1}[batch_size]
+
+
+def test_event_types_take_turns_when_there_are_more_of_them_than_a_batch_holds(database, monkeypatch):
+    monkeypatch.setattr(worker, "_fair_cursor", None)
+    group_of = add_backlog(database, {"a": 10, "b": 10, "c": 10, "d": 10, "e": 10})
+
+    rounds = [claimed_types(group_of, batch_size=2) for _ in range(5)]
+
+    assert rounds == [["a", "b"], ["c", "d"], ["e", "a"], ["b", "c"], ["d", "e"]]
+
+
+def test_share_that_an_event_type_cannot_use_goes_to_the_others(database, monkeypatch):
+    monkeypatch.setattr(worker, "_fair_cursor", None)
+    group_of = add_backlog(database, {"a": 20, "b": 1, "c": 20})
+
+    claimed = claimed_types(group_of, batch_size=9)
+
+    assert sorted(claimed) == ["a"] * 4 + ["b"] + ["c"] * 4
+
+
+def test_oldest_events_of_an_event_type_are_claimed_first(database, monkeypatch):
+    monkeypatch.setattr(worker, "_fair_cursor", None)
+    group_of = add_backlog(database, {"a": 6})
+
+    claimed = [event_id for event_id, _ in worker.claim_events(batch_size=3)]
+
+    assert claimed == list(group_of)[:3]
+
+
+def test_event_type_with_nothing_due_takes_no_turn(database, monkeypatch):
+    monkeypatch.setattr(worker, "_fair_cursor", None)
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    make_event(database, status="retry_scheduled", next_attempt_at=later)
+    with database() as db:
+        db.add_all([Event(event_type="due.event", payload={}) for _ in range(3)])
+        db.commit()
+
+    assert len(worker.claim_events(batch_size=2)) == 2
+    assert len(worker.claim_events(batch_size=2)) == 1
+    assert worker.claim_events(batch_size=2) == []
+
+
+def test_expired_lease_is_claimed_ahead_of_a_backlog(database, monkeypatch):
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 5)
+    add_backlog(database, {"noisy": 50})
+    crashed = make_event(
+        database,
+        status="processing",
+        attempts=1,
+        processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+    )
+
+    claimed = worker.claim_events(batch_size=1)
+
+    assert [event_id for event_id, _ in claimed] == [crashed]
