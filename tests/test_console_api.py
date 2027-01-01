@@ -118,7 +118,7 @@ def test_console_attempts_and_analytics_summary(client, database):
     assert data["totals"]["delivered"] == 1
     assert data["totals"]["failed"] == 1
     assert data["delivery_rate"] == 50.0
-    assert data["p95_latency_ms"] == 2500.0
+    assert data["p95_latency_ms"] == 2314.0
     assert len(data["series"]) == 24
     assert len(data["recent_failures"]) == 1
     assert "do-not-expose" not in summary.text
@@ -271,4 +271,6 @@ def test_analytics_attempt_rates_and_latency(client, database, frozen_now):
     assert data["retry_rate"] == 28.6
     assert data["delivery_rate"] == 100.0
     assert data["avg_latency_ms"] == 866.2
+    # Between 1999 and 2000: rank 0.95 * 5 = 4.75.
+    assert data["p95_latency_ms"] == 1999.8
     assert [b["count"] for b in data["latency_distribution"]] == [1, 2, 2, 1]

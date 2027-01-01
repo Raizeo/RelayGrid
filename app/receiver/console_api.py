@@ -13,7 +13,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
@@ -43,6 +43,24 @@ def _bucket_start(column, range_key: RangeKey, dialect: str):
     # SQLite (tests) stores these timestamps as UTC without an offset.
     pattern = "%Y-%m-%d %H:00:00" if range_key == "24h" else "%Y-%m-%d 00:00:00"
     return func.strftime(pattern, column)
+
+
+def _p95_duration(db: Session, duration, in_window, total: int) -> float:
+    """percentile_cont(0.95), or the same interpolation on SQLite."""
+    if db.get_bind().dialect.name == "postgresql":
+        query = select(func.percentile_cont(0.95).within_group(duration))
+        return db.scalar(query.where(*in_window))
+    # SQLite has no percentile_cont: read only the two values around the rank.
+    rank = 0.95 * (total - 1)
+    lower = math.floor(rank)
+    values = db.scalars(
+        select(duration)
+        .where(*in_window, DeliveryAttempt.duration_ms.is_not(None))
+        .order_by(duration)
+        .offset(lower)
+        .limit(2)
+    ).all()
+    return values[0] + (values[-1] - values[0]) * (rank - lower)
 
 
 def sanitize_target_origin(url: str) -> str:
@@ -297,13 +315,10 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             window_start = window_end - step * bucket_count
             fmt = "%b %d"
 
-        attempts = db.scalars(
-            select(DeliveryAttempt).where(
-                DeliveryAttempt.started_at >= window_start, DeliveryAttempt.started_at < window_end
-            )
-        ).all()
-
         dialect = db.get_bind().dialect.name
+        if dialect == "postgresql":
+            # One snapshot, so that all the queries below agree.
+            db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
         in_window = (Event.created_at >= window_start, Event.created_at < window_end)
 
         status_counts: Counter[str] = Counter()
@@ -321,38 +336,49 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             buckets[index]["received"] += count
             buckets[index][status] += count
 
-        attempt_counts: Counter[str] = Counter()
-        durations: list[int] = []
-        latency_buckets = [0, 0, 0, 0]
-        for attempt in attempts:
-            attempt_counts[attempt.status] += 1
-            if attempt.duration_ms is not None:
-                ms = max(0, attempt.duration_ms)
-                durations.append(ms)
-                if ms < 100:
-                    latency_buckets[0] += 1
-                elif ms < 500:
-                    latency_buckets[1] += 1
-                elif ms < 2000:
-                    latency_buckets[2] += 1
-                else:
-                    latency_buckets[3] += 1
+        attempts_in_window = (
+            DeliveryAttempt.started_at >= window_start,
+            DeliveryAttempt.started_at < window_end,
+        )
+        attempt_counts: Counter[str] = Counter(
+            dict(
+                db.execute(
+                    select(DeliveryAttempt.status, func.count())
+                    .where(*attempts_in_window)
+                    .group_by(DeliveryAttempt.status)
+                ).all()
+            )
+        )
+
+        # Negative durations count as zero. NULL stays NULL and is ignored.
+        duration = case(
+            (DeliveryAttempt.duration_ms < 0, 0), else_=DeliveryAttempt.duration_ms
+        )
+        duration_total, average, *latency_buckets = db.execute(
+            select(
+                func.count(duration),
+                func.avg(duration),
+                func.count().filter(duration < 100),
+                func.count().filter(duration >= 100, duration < 500),
+                func.count().filter(duration >= 500, duration < 2000),
+                func.count().filter(duration >= 2000),
+            ).where(*attempts_in_window)
+        ).one()
 
         terminal_events = status_counts["delivered"] + status_counts["failed"]
         delivery_rate = (
             round((status_counts["delivered"] / terminal_events) * 100, 1) if terminal_events > 0 else None
         )
-        total_attempts = len(attempts)
+        total_attempts = attempt_counts.total()
         retried_attempts = attempt_counts["retry_scheduled"] + attempt_counts["interrupted"]
         retry_rate = round((retried_attempts / total_attempts) * 100, 1) if total_attempts > 0 else None
 
         avg_latency: float | None = None
         p95_latency: float | None = None
-        if durations:
-            durations.sort()
-            avg_latency = round(sum(durations) / len(durations), 1)
-            rank = max(0, min(len(durations) - 1, math.ceil(0.95 * len(durations)) - 1))
-            p95_latency = float(durations[rank])
+        if duration_total:
+            avg_latency = round(float(average), 1)
+            p95 = _p95_duration(db, duration, attempts_in_window, duration_total)
+            p95_latency = round(float(p95), 1)
 
         series = [
             AnalyticsSeriesPoint(
@@ -364,7 +390,6 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             for i in range(bucket_count)
         ]
 
-        duration_total = len(durations)
         bucket_labels = ("< 100 ms", "100–500 ms", "500 ms–2 s", "> 2 s")
         latency_distribution = [
             LatencyBucket(
