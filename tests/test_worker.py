@@ -620,7 +620,7 @@ def test_lease_renewal_stops_after_successful_delivery(database, monkeypatch):
 
     monkeypatch.setattr(worker, "renew_lease", counting)
 
-    event_id = make_event(database)
+    make_event(database)
     claimed = worker.claim_events()
     assert len(claimed) == 1
 
@@ -656,7 +656,7 @@ def test_lease_renewal_stops_after_failed_delivery(database, monkeypatch):
 
     monkeypatch.setattr(worker, "renew_lease", counting)
 
-    event_id = make_event(database)
+    make_event(database)
     claimed = worker.claim_events()
     assert len(claimed) == 1
 
