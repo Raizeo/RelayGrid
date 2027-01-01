@@ -62,8 +62,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
     setCommandOpen,
     setSendEventOpen,
     apiStatus,
-    apiBaseUrl,
+    writesEnabled,
   } = useApp();
+
+  const writesDisabled = writesEnabled === false;
 
   const currentLabel = PAGE_LABELS[pathname] ?? "Overview";
 
@@ -143,7 +145,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
                 </span>
               </div>
               <p className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {apiBaseUrl || "API URL not configured"}
+                /api/relaygrid
               </p>
             </div>
           )}
@@ -208,6 +210,12 @@ export default function AppShell({ children }: { children: ReactNode }) {
             <button
               type="button"
               className="btn btn-primary btn-sm"
+              disabled={writesDisabled}
+              title={
+                writesDisabled
+                  ? "Writes are disabled on this proxy (set RELAYGRID_PROXY_ALLOW_WRITES=true)."
+                  : undefined
+              }
               onClick={() => setSendEventOpen(true)}
             >
               <Plus size={14} />

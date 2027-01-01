@@ -12,7 +12,8 @@ const DEFAULT_PAYLOAD = `{
 }`;
 
 export function SendEventModal() {
-  const { sendEventOpen, setSendEventOpen, notify, refreshApiConnection } = useApp();
+  const { sendEventOpen, setSendEventOpen, notify, refreshApiConnection, writesEnabled } = useApp();
+  const writesDisabled = writesEnabled === false;
   const [eventType, setEventType] = useState("payment.succeeded");
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [payloadText, setPayloadText] = useState(DEFAULT_PAYLOAD);
@@ -45,6 +46,11 @@ export function SendEventModal() {
     const trimmedType = eventType.trim();
     if (!trimmedType) {
       setError("Event type is required.");
+      return;
+    }
+
+    if (writesDisabled) {
+      setError("Write operations are disabled on this proxy. Set RELAYGRID_PROXY_ALLOW_WRITES=true on the server.");
       return;
     }
 
@@ -156,6 +162,15 @@ export function SendEventModal() {
             />
           </label>
 
+          {writesDisabled && (
+            <div className="banner banner-warn" role="status" style={{ marginBottom: 0 }}>
+              <span>
+                Writes are disabled on this proxy. Set <code>RELAYGRID_PROXY_ALLOW_WRITES=true</code> on the server
+                to send events.
+              </span>
+            </div>
+          )}
+
           {error && (
             <div className="banner banner-error" role="alert" style={{ marginBottom: 0 }}>
               <span>{error}</span>
@@ -172,7 +187,7 @@ export function SendEventModal() {
           >
             Cancel
           </button>
-          <button type="submit" className="btn btn-primary" disabled={submitting}>
+          <button type="submit" className="btn btn-primary" disabled={submitting || writesDisabled}>
             <Send size={13} />
             {submitting ? "Sending…" : "Send event"}
           </button>

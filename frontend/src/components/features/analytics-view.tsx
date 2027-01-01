@@ -29,9 +29,12 @@ export function AnalyticsView() {
   const { apiVersion } = useApp();
   const [range, setRange] = useState<TimeRange>("7d");
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
+
+  const requestKey = `${range}|${reload}|${apiVersion}`;
+  const loading = loadedKey !== requestKey;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -46,10 +49,10 @@ export function AnalyticsView() {
         setError(err instanceof ApiError ? err.detail : "Could not load analytics summary.");
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(requestKey);
       });
     return () => controller.abort();
-  }, [range, reload, apiVersion]);
+  }, [range, reload, apiVersion, requestKey]);
 
   return (
     <>

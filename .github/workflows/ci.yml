@@ -153,5 +153,13 @@ jobs:
         run: npm run lint
       - name: Check TypeScript types
         run: npx tsc --noEmit
-      - name: Build frontend
+      - name: Run frontend tests
+        run: npm test
+      - name: Build frontend with canary API key
         run: npm run build
+        env:
+          RELAYGRID_API_KEY: relaygrid-ci-canary-key-9f4e2a7c
+      - name: Check client bundle for API key leak
+        run: npm run check:leak
+        env:
+          RELAYGRID_API_KEY: relaygrid-ci-canary-key-9f4e2a7c

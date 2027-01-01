@@ -34,7 +34,9 @@ export function CommandPalette() {
     toggleTheme,
     setSendEventOpen,
     refreshApiConnection,
+    writesEnabled,
   } = useApp();
+  const writesDisabled = writesEnabled === false;
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
 
@@ -46,11 +48,19 @@ export function CommandPalette() {
       { id: "nav-destinations", label: "Go to Destinations", hint: "Page", icon: <Webhook size={15} />, run: () => router.push("/destinations") },
       { id: "nav-analytics", label: "Go to Analytics", hint: "Page", icon: <BarChart3 size={15} />, run: () => router.push("/analytics") },
       { id: "nav-settings", label: "Go to Settings", hint: "Page", icon: <Settings2 size={15} />, run: () => router.push("/settings") },
-      { id: "act-send", label: "Send test webhook event", hint: "Action", icon: <Plus size={15} />, run: () => setSendEventOpen(true) },
+      {
+        id: "act-send",
+        label: "Send test webhook event",
+        hint: writesDisabled ? "Writes off" : "Action",
+        icon: <Plus size={15} />,
+        run: () => {
+          if (!writesDisabled) setSendEventOpen(true);
+        },
+      },
       { id: "act-theme", label: `Switch to ${theme === "dark" ? "light" : "dark"} mode`, hint: "Appearance", icon: theme === "dark" ? <Sun size={15} /> : <Moon size={15} />, run: () => toggleTheme() },
       { id: "act-ping", label: "Recheck API health", hint: "Action", icon: <RefreshCw size={15} />, run: () => refreshApiConnection() },
     ],
-    [router, setSendEventOpen, theme, toggleTheme, refreshApiConnection],
+    [router, setSendEventOpen, theme, toggleTheme, refreshApiConnection, writesDisabled],
   );
 
   const filtered = useMemo(

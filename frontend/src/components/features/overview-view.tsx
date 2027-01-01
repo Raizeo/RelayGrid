@@ -38,16 +38,20 @@ import {
 } from "@/components/ui/primitives";
 
 export function OverviewView() {
-  const { setSendEventOpen, apiVersion } = useApp();
+  const { setSendEventOpen, apiVersion, writesEnabled } = useApp();
+  const writesDisabled = writesEnabled === false;
   const [range, setRange] = useState<TimeRange>("24h");
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [recentEvents, setRecentEvents] = useState<ApiEvent[]>([]);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [readyState, setReadyState] = useState<"checking" | "ready" | "unavailable">("checking");
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState<ApiEvent | null>(null);
+
+  const requestKey = `${range}|${reload}|${apiVersion}`;
+  const loading = loadedKey !== requestKey;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -56,7 +60,7 @@ export function OverviewView() {
       getAnalyticsSummary(range, controller.signal),
       listEvents({ limit: 6, sort: "newest" }, controller.signal),
       getSystemInfo(controller.signal).catch(() => null),
-      checkReady(undefined, controller.signal)
+      checkReady(controller.signal)
         .then(() => "ready" as const)
         .catch(() => "unavailable" as const),
     ])
@@ -74,11 +78,11 @@ export function OverviewView() {
         setReadyState("unavailable");
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(requestKey);
       });
 
     return () => controller.abort();
-  }, [range, reload, apiVersion]);
+  }, [range, reload, apiVersion, requestKey]);
 
   const queueDepth = summary
     ? summary.totals.pending + summary.totals.processing + summary.totals.retry_scheduled
@@ -112,7 +116,17 @@ export function OverviewView() {
             >
               <RefreshCw size={14} className={loading ? "spin" : ""} /> Refresh
             </button>
-            <button type="button" className="btn btn-primary" onClick={() => setSendEventOpen(true)}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={writesDisabled}
+              title={
+                writesDisabled
+                  ? "Writes are disabled on this proxy (set RELAYGRID_PROXY_ALLOW_WRITES=true)."
+                  : undefined
+              }
+              onClick={() => setSendEventOpen(true)}
+            >
               <Plus size={14} /> Send event
             </button>
           </>
@@ -316,7 +330,17 @@ export function OverviewView() {
               title="No events recorded yet"
               detail="Submit your first webhook event to watch RelayGrid persist and deliver it."
               action={
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => setSendEventOpen(true)}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={writesDisabled}
+                  title={
+                    writesDisabled
+                      ? "Writes are disabled on this proxy (set RELAYGRID_PROXY_ALLOW_WRITES=true)."
+                      : undefined
+                  }
+                  onClick={() => setSendEventOpen(true)}
+                >
                   <Plus size={13} /> Send test event
                 </button>
               }
