@@ -34,6 +34,7 @@ from app.metrics import (
     metrics_enabled,
     render_metrics,
 )
+from app.receiver.body_limit import INGESTION_PATH, EventBodyLimitMiddleware
 from app.receiver.console_api import create_console_router
 from app.receiver.errors import (
     ErrorEnvelope,
@@ -73,6 +74,7 @@ handler.setFormatter(JsonFormatter())
 logging.basicConfig(level=_settings.log_level, handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
 MAX_EVENT_PAYLOAD_BYTES = _settings.api.max_event_payload_bytes
+MAX_EVENT_BODY_BYTES = _settings.api.max_event_body_bytes
 
 TRUTHY_VALUES = {"1", "true", "yes", "on"}
 
@@ -157,6 +159,9 @@ class RequestIdMiddleware:
         await self.application(scope, receive, send_with_request_id)
 
 
+# Added first, so it runs inside the middleware below: a rejection still gets a
+# request ID, metrics and CORS headers.
+app.add_middleware(EventBodyLimitMiddleware, max_bytes=lambda: MAX_EVENT_BODY_BYTES)
 app.add_middleware(RequestIdMiddleware)
 
 
@@ -183,6 +188,9 @@ class MetricsMiddleware:
         finally:
             route = scope.get("route")
             route_path = getattr(route, "path", None) or "unmatched"
+            # An oversized body is rejected before routing sets the route.
+            if scope.get("state", {}).get("body_too_large"):
+                route_path = INGESTION_PATH
             duration = max(0.0, time.monotonic() - started)
             HTTP_REQUESTS_TOTAL.labels(
                 method=method,

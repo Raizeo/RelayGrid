@@ -271,7 +271,7 @@ All API error responses use a standardized envelope with `error.code`, `error.me
     }
   }
   ```
-- **`413 Payload Too Large`** — serialized payload exceeds `MAX_EVENT_PAYLOAD_BYTES`:
+- **`413 Payload Too Large`** — serialized payload exceeds `MAX_EVENT_PAYLOAD_BYTES`. A raw `POST /v1/events` body over `MAX_EVENT_BODY_BYTES` returns the same code with the message `Request body exceeds configured size limit`:
   ```json
   {
     "error": {
@@ -383,8 +383,18 @@ only when `ENABLE_TEST_WEBHOOK=true`. Local `compose.yaml` enables
 This is single-key protection; tenant isolation and a production identity
 system are not implemented. Configure browser origins with
 `RELAYGRID_CORS_ORIGINS` as a comma-separated list.
-Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
-(default 1 MiB).
+`POST /v1/events` has two size limits, both returning `413`:
+
+- `MAX_EVENT_BODY_BYTES` counts the raw request body, including the event
+  envelope, whitespace and escape sequences. Headers and chunked transfer framing
+  are not counted. A body of exactly the limit is allowed. It is checked before
+  authentication, JSON parsing and validation, whether or not `Content-Length`
+  is present or correct. It defaults to `MAX_EVENT_PAYLOAD_BYTES` + 65536.
+- `MAX_EVENT_PAYLOAD_BYTES` (default 1 MiB) counts only the parsed `payload`,
+  re-serialized as compact UTF-8 JSON.
+
+A payload within its limit can still exceed the raw limit if it is sent with heavy
+indentation or `\uXXXX` escapes; raise `MAX_EVENT_BODY_BYTES` for such clients.
 
 ### Payload integrity
 
@@ -598,7 +608,8 @@ target. Destination registration and fan-out are not implemented yet.
 | `DATABASE_USER` / `DATABASE_NAME` | `relaygrid` / `relaygrid` | non-empty | Component DB connection |
 | `RELAYGRID_API_KEY` | unset (no auth) | optional string | API: single-key `X-API-Key` check on `/v1` |
 | `RELAYGRID_CORS_ORIGINS` | `http://localhost:3000` | comma-separated origins | API browser origins |
-| `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | integer `>= 1024` | API ingestion size limit |
+| `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | integer `>= 1024` | Parsed `payload` size limit (compact UTF-8 JSON) |
+| `MAX_EVENT_BODY_BYTES` | payload limit + `65536` | integer `>= 1024` | Raw `POST /v1/events` body limit |
 | `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | `http://` or `https://` URL | Worker single delivery target |
 | `ALLOW_INSECURE_HTTP_DESTINATIONS` | `false` | boolean (`true`/`false`) | Allow `http://` outbound delivery targets (local dev only) |
 | `DELIVERY_ALLOWED_HOSTS` | empty | comma-separated `host`, `host:port`, IP, or CIDR | Explicit allowlist bypassing private-IP SSRF blocks |

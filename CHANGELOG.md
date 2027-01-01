@@ -7,6 +7,7 @@ The project is currently under active development.
 ## [Unreleased]
 
 ### Added
+- Raw request-body limit on `POST /v1/events` (`MAX_EVENT_BODY_BYTES`), enforced before JSON parsing.
 - SHA-256 digest of every event payload, checked on inspection and replay.
 - Initial FastAPI webhook ingestion endpoint.
 - Versioned payload schemas with a backward compatibility check, optional validation at ingestion, and the schema version stored on each event.

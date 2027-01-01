@@ -40,6 +40,7 @@ class ApiSettings:
     api_key: str | None = None
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
+    max_event_body_bytes: int = 1_114_112
 
 
 @dataclass(frozen=True)
@@ -253,10 +254,17 @@ def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
 def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
     raw_key = env.get("RELAYGRID_API_KEY")
     api_key = raw_key if raw_key else None
+    max_payload = _parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024)
+    # Blank means unset (Compose passes an empty string). The default leaves 64 KiB
+    # for the event envelope, so raising the payload limit raises this one too.
+    max_body = max_payload + 65_536
+    if (env.get("MAX_EVENT_BODY_BYTES") or "").strip():
+        max_body = _parse_int(env, "MAX_EVENT_BODY_BYTES", max_body, min_value=1024)
     return ApiSettings(
         api_key=api_key,
         cors_origins=_parse_cors_origins(env),
-        max_event_payload_bytes=_parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024),
+        max_event_payload_bytes=max_payload,
+        max_event_body_bytes=max_body,
     )
 
 
