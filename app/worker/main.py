@@ -6,6 +6,7 @@ import random
 import signal
 import threading
 import time
+from functools import partial
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -23,8 +24,9 @@ from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
 from app.db.database import SessionLocal
-from app.db.models import DeliveryAttempt, Event
+from app.db.models import DeliveryAttempt, Event, DestinationDelivery, DestinationAttempt
 from app.metrics import (
+    STALE_LEASE_REJECTIONS,
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
     EVENTS_EXHAUSTED_TOTAL,
@@ -203,7 +205,7 @@ def parse_retry_after(header_value: str | None, now: datetime) -> datetime | Non
     return min(target, max_at)
 
 
-def claim_events(now: datetime | None = None, batch_size: int | None = None) -> list[tuple[UUID, UUID]]:
+def claim_events(now: datetime | None = None, batch_size: int | None = None, *, work_model=Event, attempt_model=DeliveryAttempt) -> list[tuple[UUID, UUID]]:
     """Claim due or lease-expired events and persist an in-flight attempt."""
     claimed: list[tuple[UUID, UUID]] = []
     traces: list[tuple[str | None, dict[str, str | int]]] = []
@@ -216,30 +218,30 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     with suppress_instrumentation(), SessionLocal() as db, db.begin():
         effective_now = aware_utc(now) if now is not None else _db_now(db)
         lease_cutoff = effective_now - timedelta(seconds=PROCESSING_LEASE)
-        predecessor = aliased(Event)
+        predecessor = aliased(work_model)
+        scope = [predecessor.destination_id == work_model.destination_id] if work_model is DestinationDelivery else [predecessor.destination_ids.is_(None)]
         has_blocking_predecessor = exists(
             select(1).where(
-                predecessor.ordering_key == Event.ordering_key,
+                *scope,
+                predecessor.ordering_key == work_model.ordering_key,
                 predecessor.ordering_key.is_not(None),
-                or_(
-                    predecessor.created_at < Event.created_at,
-                    and_(predecessor.created_at == Event.created_at, predecessor.id < Event.id),
-                ),
+                (predecessor.ordering_position < work_model.ordering_position) if work_model is DestinationDelivery else or_(predecessor.created_at < work_model.created_at, and_(predecessor.created_at == work_model.created_at, predecessor.id < work_model.id)),
                 predecessor.status != "delivered",
                 predecessor.ordering_released_at.is_(None),
             )
         )
         candidates = db.scalars(
-            select(Event)
+            select(work_model)
             .where(
                 or_(
-                    (Event.status.in_(("pending", "retry_scheduled")))
-                    & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= effective_now),
-                    (Event.status == "processing") & (Event.processing_started_at <= lease_cutoff),
+                    (work_model.status.in_(("pending", "retry_scheduled")))
+                    & or_(work_model.next_attempt_at.is_(None), work_model.next_attempt_at <= effective_now),
+                    (work_model.status == "processing") & (work_model.processing_started_at <= lease_cutoff),
                 ),
                 ~has_blocking_predecessor,
+                *([work_model.destination_ids.is_(None)] if work_model is Event else []),
             )
-            .order_by(Event.created_at, Event.id)
+            .order_by(work_model.created_at, work_model.id)
             .limit(batch_size or BATCH_SIZE)
             .with_for_update(skip_locked=True)
         ).all()
@@ -248,9 +250,9 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
             is_reclaimed = event.status == "processing"
             if is_reclaimed:
                 stale_attempts = db.scalars(
-                    select(DeliveryAttempt)
-                    .where(DeliveryAttempt.event_id == event.id, DeliveryAttempt.status == "processing")
-                    .order_by(DeliveryAttempt.attempt_number.desc())
+                    select(attempt_model)
+                    .where(attempt_model.event_id == event.id, attempt_model.status == "processing")
+                    .order_by(attempt_model.attempt_number.desc())
                 ).all()
                 for previous in stale_attempts:
                     previous.status = "interrupted"
@@ -272,11 +274,12 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                 continue
 
             event.attempts += 1
+            event.lease_generation += 1
             event.status = "processing"
             if is_reclaimed:
                 event.error_code = DeliveryErrorCode.LEASE_EXPIRED
             event.processing_started_at = effective_now
-            attempt = DeliveryAttempt(event_id=event.id, attempt_number=event.attempts, started_at=effective_now)
+            attempt = attempt_model(event_id=event.id, attempt_number=event.attempts, lease_generation=event.lease_generation, started_at=effective_now)
             db.add(attempt)
             db.flush()
             claimed.append((event.id, attempt.id))
@@ -335,6 +338,7 @@ def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None 
         candidates = db.scalars(
             select(Event)
             .where(
+                Event.destination_ids.is_(None),
                 Event.status.in_(("delivered", "failed")),
                 terminal_at <= cutoff,
                 or_(
@@ -361,17 +365,35 @@ def trace_attributes(event: Event) -> dict[str, str | int]:
     return {"relaygrid.event.id": str(event.id), "relaygrid.attempt.number": event.attempts}
 
 
-def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None = None) -> None:
+def reject_stale_lease(event_id, attempt_id, stage):
+    if metrics_enabled():
+        STALE_LEASE_REJECTIONS.labels(stage=stage).inc()
+    logger.info("stale_lease_rejected", extra={"event_id": str(event_id), "attempt_id": str(attempt_id)})
+
+
+def owns_attempt(work, attempt) -> bool:
+    return (
+        work is not None and attempt is not None
+        and attempt.event_id == work.id
+        and work.status == "processing" and attempt.status == "processing"
+        and work.lease_generation == attempt.lease_generation
+        and work.attempts == attempt.attempt_number
+    )
+
+
+def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None = None, *, work_model=Event, attempt_model=DeliveryAttempt) -> None:
     """Attempt one delivery, in the trace of the request that created the event."""
     with suppress_instrumentation(), SessionLocal() as db:
-        event = db.get(Event, event_id)
-        if event is None or event.status != "processing":
+        event = db.get(work_model, event_id)
+        attempt = db.get(attempt_model, attempt_id)
+        if not owns_attempt(event, attempt):
+            reject_stale_lease(event_id, attempt_id, "pre_send")
             return
-        envelope = {"id": str(event.id), "event_type": event.event_type, "payload": event.payload}
+        envelope = {"id": str(event.event_id if work_model is DestinationDelivery else event.id), "event_type": event.event_type, "payload": event.payload}
         context, attributes = telemetry.parent(event.traceparent), trace_attributes(event)
 
     with telemetry.span("relaygrid.deliver", SpanKind.CONSUMER, context=context, attributes=attributes) as span:
-        outcome = send_and_record(envelope, event_id, attempt_id, client)
+        outcome = send_and_record(envelope, event_id, attempt_id, client, work_model=work_model, attempt_model=attempt_model)
         if outcome:
             span.set_attribute("relaygrid.delivery.outcome", outcome)
             if outcome != "delivered":
@@ -417,9 +439,16 @@ def sign_body(body: bytes, secret: str) -> str:
 
 
 def send_and_record(
-    envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
+    envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None, *, work_model=Event, attempt_model=DeliveryAttempt
 ) -> str | None:
     """Returns the status of the attempt, or None if another worker has taken over."""
+    with SessionLocal() as db:
+        work = db.get(work_model, event_id)
+        attempt = db.get(attempt_model, attempt_id)
+        if not owns_attempt(work, attempt):
+            reject_stale_lease(event_id, attempt_id, "pre_send")
+            return None
+        target_url = work.target_url if work_model is DestinationDelivery else DELIVERY_URL
     owns_client = client is None
     client = client or build_delivery_client()
     started = time.monotonic()
@@ -435,7 +464,7 @@ def send_and_record(
         headers[SIGNATURE_HEADER] = sign_body(body, DELIVERY_SIGNING_SECRET)
 
     try:
-        with client.stream("POST", DELIVERY_URL, content=body, headers=headers) as response:
+        with client.stream("POST", target_url, content=body, headers=headers) as response:
             response_status = response.status_code
             error_code = classify_delivery_failure(status_code=response_status)
             if 200 <= response.status_code < 300:
@@ -467,9 +496,10 @@ def send_and_record(
     outcome: str | None = None
     with SessionLocal() as db, db.begin():
         now = _db_now(db)
-        event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
-        attempt = db.get(DeliveryAttempt, attempt_id)
-        if event is None or attempt is None or attempt.status != "processing":
+        event = db.scalar(select(work_model).where(work_model.id == event_id).with_for_update())
+        attempt = db.scalar(select(attempt_model).where(attempt_model.id == attempt_id).with_for_update())
+        if not owns_attempt(event, attempt):
+            reject_stale_lease(event_id, attempt_id, "record")
             return None
         attempt.completed_at = now
         attempt.response_status = response_status
@@ -539,6 +569,7 @@ def run_worker() -> None:
     )
     metrics_server = start_worker_metrics_server()
     next_retention_cleanup = 0.0
+    destination_turn = True
     try:
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
@@ -558,8 +589,12 @@ def run_worker() -> None:
                         next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
                     if metrics_enabled():
                         refresh_queue_metrics()
-                    claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
-                    futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
+                    limit = min(BATCH_SIZE, WORKER_CONCURRENCY)
+                    model, attempts_model = (DestinationDelivery, DestinationAttempt) if destination_turn else (Event, DeliveryAttempt)
+                    destination_turn = not destination_turn
+                    claimed = claim_events(batch_size=limit, work_model=model, attempt_model=attempts_model)
+                    delivery = partial(deliver_event, work_model=model, attempt_model=attempts_model)
+                    futures = [pool.submit(delivery, event_id, attempt_id, client) for event_id, attempt_id in claimed]
                     for future in as_completed(futures):
                         try:
                             future.result()

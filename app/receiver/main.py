@@ -34,6 +34,7 @@ from app.metrics import (
     render_metrics,
 )
 from app.receiver.console_api import create_console_router
+from app.receiver.destination_api import create_destination_router, enqueue_destinations
 from app.receiver.errors import (
     ErrorEnvelope,
     install_error_openapi_schema,
@@ -209,13 +210,13 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
     allow_headers=["Content-Type", "Idempotency-Key", "X-API-Key", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
 )
 
 
-EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
+EventStatus = Literal["routed", "pending", "processing", "retry_scheduled", "delivered", "failed"]
 
 
 class AuditAction(StrEnum):
@@ -250,10 +251,13 @@ class EventCreate(BaseModel):
     payload: dict[str, Any]
     schema_id: str | None = Field(default=None, pattern=SCHEMA_ID_PATTERN)
     schema_version: int | None = Field(default=None, ge=1, le=MAX_VERSION)
+    destination_ids: list[UUID] | None = Field(default=None, min_length=1, max_length=100)
     ordering_key: str | None = Field(default=None, min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._:-]+$")
 
     @model_validator(mode="after")
     def version_needs_schema(self):
+        if self.destination_ids is not None and len(set(self.destination_ids)) != len(self.destination_ids):
+            raise ValueError("Duplicate destination IDs")
         if self.schema_version is not None and self.schema_id is None:
             raise PydanticCustomError(
                 "schema_id_required", "schema_version requires schema_id"
@@ -301,6 +305,7 @@ class EventResponse(BaseModel):
     schema_version: int | None = None
     ordering_key: str | None = None
     ordering_released_at: datetime | None = None
+    destination_ids: list[UUID] | None = None
 
 
 class OrderingReleaseResponse(BaseModel):
@@ -382,6 +387,7 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
         and canonical_payload(existing.payload) == canonical_payload(event_data.payload)
         and existing.schema_id == event_data.schema_id
         and existing.ordering_key == event_data.ordering_key
+        and existing.destination_ids == (sorted(str(i) for i in event_data.destination_ids) if event_data.destination_ids is not None else None)
         # A retry that names no version keeps the one the event was accepted with.
         and event_data.schema_version in (None, existing.schema_version)
     )
@@ -389,7 +395,7 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
 
 def assign_ordering_position(db: Session, event: Event) -> None:
     """Serialize acceptance in a key group and assign a strictly increasing position."""
-    if event.ordering_key is None:
+    if event.ordering_key is None or event.destination_ids is not None:
         return
     if db.get_bind().dialect.name == "postgresql":
         lock_name = f"relaygrid.ordering:{event.ordering_key}"
@@ -452,6 +458,10 @@ def save_event(
     with telemetry.span("relaygrid.accept", SpanKind.PRODUCER, links=links) as span:
         event.traceparent = telemetry.traceparent()
         db.add(event)
+        if event.destination_ids is not None:
+            event.status = "routed"
+            db.flush()
+            enqueue_destinations(db, event)
         if audit_log is not None:
             db.add(audit_log)
         db.commit()
@@ -537,6 +547,7 @@ def create_event(
             schema_version=value.schema_version,
             ordering_key=value.ordering_key,
             ordering_released_at=value.ordering_released_at,
+            destination_ids=value.destination_ids,
         )
 
     def record_ingestion(outcome: str) -> None:
@@ -576,6 +587,7 @@ def create_event(
         idempotency_key=idempotency_key,
         request_id=request_id,
         ordering_key=event_data.ordering_key,
+        destination_ids=sorted(str(i) for i in event_data.destination_ids) if event_data.destination_ids is not None else None,
     )
     try:
         assign_ordering_position(db, event)
@@ -819,6 +831,7 @@ def list_events(
                 schema_version=event.schema_version,
                 ordering_key=event.ordering_key,
                 ordering_released_at=event.ordering_released_at,
+        destination_ids=event.destination_ids,
             )
             for event in page_rows
         ],
@@ -855,6 +868,7 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
         schema_version=event.schema_version,
         ordering_key=event.ordering_key,
         ordering_released_at=event.ordering_released_at,
+        destination_ids=event.destination_ids,
     )
 
 
@@ -910,6 +924,7 @@ def release_ordering_predecessor(
     earlier = db.scalar(
         select(Event.id)
         .where(
+            Event.destination_ids.is_(None),
             Event.ordering_key == event.ordering_key,
             Event.ordering_released_at.is_(None),
             Event.status != "delivered",
@@ -1026,6 +1041,7 @@ def replay_event(
         schema_id=original.schema_id,
         schema_version=original.schema_version,
         ordering_key=original.ordering_key,
+        destination_ids=original.destination_ids,
     )
     audit_log = make_audit_log(
         action=AuditAction.EVENT_REPLAYED,
@@ -1062,6 +1078,7 @@ def replay_event(
         schema_version=replay.schema_version,
         ordering_key=replay.ordering_key,
         ordering_released_at=replay.ordering_released_at,
+        destination_ids=replay.destination_ids,
     )
 
 
@@ -1079,3 +1096,5 @@ app.include_router(
         test_webhook_flag=test_webhook_enabled,
     )
 )
+
+app.include_router(create_destination_router(require_api_key))
