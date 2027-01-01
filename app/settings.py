@@ -31,6 +31,7 @@ class DatabaseSettings:
     pool_size: int = 5
     max_overflow: int = 10
     pool_recycle_seconds: int = 1800
+    pool_timeout_seconds: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -247,6 +248,7 @@ def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
         pool_size=_parse_int(env, "DB_POOL_SIZE", 5, min_value=1),
         max_overflow=_parse_int(env, "DB_MAX_OVERFLOW", 10, min_value=0),
         pool_recycle_seconds=_parse_int(env, "DB_POOL_RECYCLE_SECONDS", 1800, min_value=0),
+        pool_timeout_seconds=_parse_float(env, "DB_POOL_TIMEOUT_SECONDS", 30.0, min_value=0.1),
     )
 
 

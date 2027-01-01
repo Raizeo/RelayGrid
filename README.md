@@ -616,6 +616,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `RETRY_BACKOFF_MAX_SECONDS` | `300` | finite number `>= RETRY_BACKOFF_BASE_SECONDS` | Worker retry backoff cap |
 | `DB_POOL_SIZE` | `5` | integer `>= 1` | SQLAlchemy pool size |
 | `DB_MAX_OVERFLOW` | `10` | integer `>= 0` | SQLAlchemy pool overflow |
+| `DB_POOL_TIMEOUT_SECONDS` | `30` | finite number `>= 0.1` | SQLAlchemy pool timeout (seconds) |
 | `DB_POOL_RECYCLE_SECONDS` | `1800` | integer `>= 0` | SQLAlchemy connection recycle (seconds) |
 | `LOG_LEVEL` | `INFO` | `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET` | API and worker structured logs |
 

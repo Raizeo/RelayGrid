@@ -1,6 +1,10 @@
+import time
 from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.pool import QueuePool
 
 from app.settings import SettingsError, load_settings
 
@@ -18,6 +22,7 @@ def test_defaults_with_database_url():
     assert settings.database.pool_size == 5
     assert settings.database.max_overflow == 10
     assert settings.database.pool_recycle_seconds == 1800
+    assert settings.database.pool_timeout_seconds == 30.0
 
     assert settings.api.api_key is None
     assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
@@ -91,6 +96,7 @@ def test_valid_overrides_and_component_database_config():
             "DATABASE_PASSWORD": "super-secret-password",
             "DB_POOL_SIZE": "12",
             "DB_MAX_OVERFLOW": "0",
+            "DB_POOL_TIMEOUT_SECONDS": "7.5",
             "DB_POOL_RECYCLE_SECONDS": "900",
             "RELAYGRID_API_KEY": "api-secret",
             "RELAYGRID_CORS_ORIGINS": "https://app.example, http://localhost:3000 ",
@@ -123,6 +129,7 @@ def test_valid_overrides_and_component_database_config():
     assert settings.database.pool_size == 12
     assert settings.database.max_overflow == 0
     assert settings.database.pool_recycle_seconds == 900
+    assert settings.database.pool_timeout_seconds == 7.5
     assert settings.api.api_key == "api-secret"
     assert settings.api.cors_origins == ("https://app.example", "http://localhost:3000")
     assert settings.api.max_event_payload_bytes == 2048
@@ -176,6 +183,7 @@ def test_missing_database_configuration_fails_with_setting_names_and_no_secrets(
         ("DB_POOL_SIZE", "1.5"),
         ("DB_MAX_OVERFLOW", "none"),
         ("DB_POOL_RECYCLE_SECONDS", "ten"),
+        ("DB_POOL_TIMEOUT_SECONDS", "soon"),
         ("MAX_EVENT_PAYLOAD_BYTES", "1MB"),
         ("WORKER_BATCH_SIZE", "ten"),
         ("WORKER_CONCURRENCY", ""),
@@ -209,6 +217,8 @@ def test_invalid_numeric_types_fail_with_setting_name(key, value):
         ({"DB_POOL_SIZE": "0"}, "DB_POOL_SIZE"),
         ({"DB_MAX_OVERFLOW": "-1"}, "DB_MAX_OVERFLOW"),
         ({"DB_POOL_RECYCLE_SECONDS": "-1"}, "DB_POOL_RECYCLE_SECONDS"),
+        ({"DB_POOL_TIMEOUT_SECONDS": "0"}, "DB_POOL_TIMEOUT_SECONDS"),
+        ({"DB_POOL_TIMEOUT_SECONDS": "-1"}, "DB_POOL_TIMEOUT_SECONDS"),
         ({"MAX_EVENT_PAYLOAD_BYTES": "1023"}, "MAX_EVENT_PAYLOAD_BYTES"),
         ({"WORKER_BATCH_SIZE": "0"}, "WORKER_BATCH_SIZE"),
         ({"WORKER_CONCURRENCY": "0"}, "WORKER_CONCURRENCY"),
@@ -291,7 +301,6 @@ def test_load_settings_with_explicit_env_is_isolated_from_os_environ(monkeypatch
 def test_normalize_database_url_for_paas_providers(raw_url, expected):
     settings = load_settings(env={"DATABASE_URL": raw_url})
     assert settings.database.url == expected
-
 def test_signing_secret_is_optional_and_hidden_from_repr():
     base = {"DATABASE_URL": "sqlite://"}
     assert load_settings(base).worker.delivery_signing_secret is None
@@ -299,3 +308,28 @@ def test_signing_secret_is_optional_and_hidden_from_repr():
     settings = load_settings({**base, "DELIVERY_SIGNING_SECRET": "hidden-value"})
     assert settings.worker.delivery_signing_secret == "hidden-value"
     assert "hidden-value" not in repr(settings)
+
+
+def test_saturated_pool_times_out_within_configured_bound(tmp_path):
+    settings = load_settings(
+        env=_base_env(
+            DB_POOL_SIZE="1",
+            DB_MAX_OVERFLOW="0",
+            DB_POOL_TIMEOUT_SECONDS="0.1",
+        )
+    )
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'pool.db'}",
+        poolclass=QueuePool,
+        pool_size=settings.database.pool_size,
+        max_overflow=settings.database.max_overflow,
+        pool_timeout=settings.database.pool_timeout_seconds,
+    )
+    try:
+        with engine.connect():
+            started = time.monotonic()
+            with pytest.raises(PoolTimeoutError):
+                engine.connect()
+            assert time.monotonic() - started < 2
+    finally:
+        engine.dispose()
