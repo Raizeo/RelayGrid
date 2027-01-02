@@ -304,6 +304,7 @@ def test_terminal_event_retention_is_bounded_and_releases_deleted_idempotency_ke
     monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
     now = datetime(2026, 12, 30, tzinfo=timezone.utc)
     old = now - timedelta(days=31)
+    monkeypatch.setattr(worker, "IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS", 0)
     retained_id = make_event(
         database,
         status="delivered",

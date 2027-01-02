@@ -458,7 +458,9 @@ and numbers are compared by value: `100`, `100.0` and `1e2` are equal, and so
 are `0` and `-0.0`, while `true` and `1` are not) returns `200 OK` with the original event, including its original `id` and
 `request_id`. Reusing the same key with a different `event_type` or `payload`
 returns `409 Conflict` without modifying the stored event or echoing payload
-contents. A malformed key is rejected with `422` and:
+contents. After the original event is purged, a reserved key returns
+`409 Conflict` even for a matching retry. See [retention](#terminal-event-retention).
+A malformed key is rejected with `422` and:
 
 ```json
 {
@@ -618,6 +620,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
 | `MAX_DELIVERY_ATTEMPTS` | `5` | integer `>= 1` | Worker retry cap |
 | `WORKER_BATCH_SIZE` | `10` | integer `>= 1` | Worker claim batch size |
+| `IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS` | `90` | integer `0..36500` | Extra days to reserve ingestion keys after event deletion. Zero stops new reservations. |
 | `EVENT_RETENTION_DAYS` | `30` | integer `0..36500`; `0` disables cleanup | Worker terminal event retention |
 | `EVENT_RETENTION_BATCH_SIZE` | `100` | integer `1..10000` | Maximum terminal events deleted per cleanup transaction |
 | `EVENT_RETENTION_INTERVAL_SECONDS` | `60` | finite number `>= 1` | Worker cleanup interval |
@@ -645,11 +648,26 @@ without the corresponding timestamp fall back to `created_at`. Pending,
 retry-scheduled, and processing events are never eligible. PostgreSQL workers
 lock candidate event rows with `FOR UPDATE SKIP LOCKED`, so concurrent cleanup
 workers take separate batches without holding locks while sending deliveries.
-Deleting an event also deletes its delivery attempts. Its idempotency key is
-kept for the same retention period and becomes reusable when the event is
-deleted; clients should avoid reusing keys inside that period. Set
-`EVENT_RETENTION_DAYS=0` to disable cleanup. This feature adds no schema
-migration.
+Deleting an event also deletes its delivery attempts. Apply migration
+`0008_idempotency_tombstones.sql` before deploying the new API and workers.
+In the same transaction as deletion, the worker reserves each ingestion
+key for another `IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS` (default 90).
+This cannot recover keys deleted before rollout.
+
+The reservation stores the key, original event ID, type, schema version,
+status, timestamps and a SHA-256 fingerprint of type, schema ID and payload.
+It stores no raw payload. While reserved, an equivalent retry gets HTTP 409
+with `Original event expired; retry not queued`. A different request gets
+the existing 409 conflict response. Neither queues another delivery.
+After expiry the key is reusable immediately. Each cleanup also prunes up
+to `EVENT_RETENTION_BATCH_SIZE` expired reservations, skipping locked rows.
+
+Set `EVENT_RETENTION_DAYS=0` to stop the periodic sweep, or set
+`IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS=0` to stop creating reservations
+while continuing event cleanup. Existing reservations still expire on
+schedule. If policy requires early removal, an authorized operator can
+delete the relevant rows from `idempotency_tombstones` by key. This allows
+immediate reuse and can cause duplicate delivery on a late retry.
 
 ### Install dependencies
 

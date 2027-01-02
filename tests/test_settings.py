@@ -44,6 +44,7 @@ def test_defaults_with_database_url():
     assert settings.worker.health_max_stall_seconds == 35.0
     assert settings.worker.queue_metrics_refresh_seconds == 15.0
     assert settings.worker.event_retention_days == 30
+    assert settings.worker.idempotency_tombstone_retention_days == 90
     assert settings.worker.event_retention_batch_size == 100
     assert settings.worker.event_retention_interval_seconds == 60.0
 
@@ -158,6 +159,7 @@ def test_valid_overrides_and_component_database_config():
             "WORKER_HEALTH_MAX_STALL_SECONDS": "16",
             "QUEUE_METRICS_REFRESH_SECONDS": "30",
             "EVENT_RETENTION_DAYS": "14",
+            "IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS": "0",
             "EVENT_RETENTION_BATCH_SIZE": "250",
             "EVENT_RETENTION_INTERVAL_SECONDS": "120",
             "LOG_LEVEL": "debug",
@@ -193,6 +195,7 @@ def test_valid_overrides_and_component_database_config():
     assert settings.worker.health_max_stall_seconds == 16.0
     assert settings.worker.queue_metrics_refresh_seconds == 30.0
     assert settings.worker.event_retention_days == 14
+    assert settings.worker.idempotency_tombstone_retention_days == 0
     assert settings.worker.event_retention_batch_size == 250
     assert settings.worker.event_retention_interval_seconds == 120.0
     assert settings.log_level == "DEBUG"
@@ -243,6 +246,7 @@ def test_missing_database_configuration_fails_with_setting_names_and_no_secrets(
         ("WORKER_HEALTH_MAX_STALL_SECONDS", "later"),
         ("QUEUE_METRICS_REFRESH_SECONDS", "often"),
         ("EVENT_RETENTION_DAYS", "forever"),
+        ("IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS", "-1"),
         ("EVENT_RETENTION_BATCH_SIZE", "many"),
         ("EVENT_RETENTION_INTERVAL_SECONDS", "soon"),
     ],

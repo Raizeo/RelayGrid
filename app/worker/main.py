@@ -31,7 +31,8 @@ from app.delivery.network_policy import (
     build_delivery_ssl_context,
 )
 from app.db.database import SessionLocal
-from app.db.models import DeliveryAttempt, Event
+from app.db.models import DeliveryAttempt, Event, IdempotencyTombstone
+from app.integrity import request_fingerprint
 from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
@@ -76,6 +77,7 @@ WORKER_SHUTDOWN_GRACE_SECONDS = _worker_settings.shutdown_grace_seconds
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
 EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
+IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS = _worker_settings.idempotency_tombstone_retention_days
 EVENT_RETENTION_BATCH_SIZE = _worker_settings.event_retention_batch_size
 EVENT_RETENTION_INTERVAL_SECONDS = _worker_settings.event_retention_interval_seconds
 
@@ -345,6 +347,18 @@ def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None 
     deleted = 0
     with SessionLocal() as db, db.begin():
         effective_now = aware_utc(now) if now is not None else _db_now(db)
+        expired = (
+            select(IdempotencyTombstone.idempotency_key)
+            .where(IdempotencyTombstone.expires_at <= effective_now)
+            .order_by(IdempotencyTombstone.expires_at, IdempotencyTombstone.idempotency_key)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        db.execute(
+            delete(IdempotencyTombstone)
+            .where(IdempotencyTombstone.idempotency_key.in_(expired))
+            .execution_options(synchronize_session=False)
+        )
         cutoff = effective_now - timedelta(days=EVENT_RETENTION_DAYS)
         last_completed_at = (
             select(func.max(DeliveryAttempt.completed_at))
@@ -363,6 +377,22 @@ def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None 
             .limit(limit)
             .with_for_update(skip_locked=True)
         ).all()
+        if IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS:
+            expires = effective_now + timedelta(days=IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS)
+            for event in candidates:
+                if event.idempotency_key is None:
+                    continue
+                db.add(IdempotencyTombstone(
+                    idempotency_key=event.idempotency_key,
+                    event_id=event.id,
+                    event_type=event.event_type,
+                    schema_version=event.schema_version,
+                    request_fingerprint=request_fingerprint(event.event_type, event.schema_id, event.payload),
+                    status=event.status,
+                    archived_at=effective_now,
+                    expires_at=expires,
+                ))
+            db.flush()
         event_ids = [event.id for event in candidates]
         if event_ids:
             # Explicitly remove attempts as well as relying on PostgreSQL's
