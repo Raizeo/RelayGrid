@@ -473,6 +473,8 @@ def send_and_record(
     retryable = True
 
     body = serialize_envelope(envelope)
+    # Derived from the immutable event ID, so every retry and every
+    # reclaimed delivery reuses the same key for downstream dedupe.
     headers = {"Content-Type": "application/json", "Idempotency-Key": str(event_id)}
     if DELIVERY_SIGNING_SECRET:
         headers[SIGNATURE_HEADER] = sign_body(body, DELIVERY_SIGNING_SECRET)

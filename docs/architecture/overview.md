@@ -76,7 +76,17 @@ RelayGrid provides **at-least-once** HTTP delivery:
 - Events are durably committed to PostgreSQL before the API returns `202 Accepted`.
 - Workers claim rows and commit `status='processing'` + `processing_started_at` **before** issuing outbound HTTP requests.
 - If a worker crashes after the destination accepts the request but before committing the delivery outcome, lease recovery will reclaim and resend the event.
-- Downstream webhook consumers must handle duplicate deliveries idempotently.
+- Downstream webhook consumers must handle duplicate deliveries idempotently. To make that easier, every outbound delivery includes an `Idempotency-Key` header whose value is the event's immutable ID (also present as `id` in the payload). The value is identical for every retry and for redelivery after lease recovery, and differs between events, so consumers can deduplicate by recording the keys they have already processed:
+
+```python
+key = request.headers.get("Idempotency-Key") or payload["id"]
+if key in processed_keys:
+    return  # duplicate delivery; already handled
+handle_event(payload)
+processed_keys.add(key)
+```
+
+The header is additive: payload formats are unchanged, and it is not a signature. When `DELIVERY_SIGNING_SECRET` is configured, verify `X-RelayGrid-Signature-V1` against the raw request body first and deduplicate using the signed `payload["id"]` (or confirm `Idempotency-Key` matches it), because V1 signatures cover the body rather than headers.
 
 ## Known Architectural Limits
 

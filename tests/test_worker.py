@@ -202,6 +202,96 @@ def test_claim_and_successful_delivery_are_recorded(database, monkeypatch):
         assert attempt.duration_ms is not None
 
 
+def test_delivery_includes_event_id_as_idempotency_header(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    event_id = make_event(database)
+    claimed = worker.claim_events()
+    seen = {}
+
+    def handler(request):
+        seen["headers"] = request.headers
+        seen["body"] = request.content
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    assert seen["headers"]["Idempotency-Key"] == str(event_id)
+    assert json.loads(seen["body"]) == {
+        "id": str(event_id),
+        "event_type": "test.event",
+        "payload": {"value": 1},
+    }
+
+
+def test_idempotency_header_is_stable_across_retry_and_reclaim(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 5)
+    event_id = make_event(database)
+    keys = []
+
+    def capturing_handler(status):
+        def handler(request):
+            keys.append(request.headers["Idempotency-Key"])
+            return httpx.Response(status)
+
+        return handler
+
+    def deliver_once(status):
+        claimed = worker.claim_events()
+        assert len(claimed) == 1
+        transport = httpx.MockTransport(capturing_handler(status))
+        with httpx.Client(transport=transport) as client:
+            worker.deliver_event(*claimed[0], client=client)
+
+    deliver_once(503)
+    with database() as db:
+        event = db.get(Event, event_id)
+        event.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+    deliver_once(503)
+
+    # Simulate a worker crash after claiming, then reclaim the expired lease.
+    with database() as db:
+        event = db.get(Event, event_id)
+        event.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+    assert len(worker.claim_events()) == 1
+    with database() as db:
+        event = db.get(Event, event_id)
+        event.processing_started_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        db.commit()
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 5)
+    reclaimed = worker.claim_events()
+    assert len(reclaimed) == 1
+    transport = httpx.MockTransport(capturing_handler(204))
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*reclaimed[0], client=client)
+
+    assert keys == [str(event_id)] * 3
+
+
+def test_idempotency_header_differs_between_events(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    first_id = make_event(database)
+    second_id = make_event(database)
+    claimed = worker.claim_events()
+    assert len(claimed) == 2
+    keys = []
+
+    def handler(request):
+        keys.append(request.headers["Idempotency-Key"])
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        for event_id, attempt_id in claimed:
+            worker.deliver_event(event_id, attempt_id, client=client)
+
+    assert set(keys) == {str(first_id), str(second_id)}
+
+
 def test_transient_failure_schedules_jittered_retry(database, monkeypatch):
     monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
     monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
