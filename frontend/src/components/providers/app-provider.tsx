@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import type { ThemeMode } from "@/lib/types";
-import { getApiBaseUrl } from "@/lib/api";
+import { checkHealth, subscribeWritesEnabled } from "@/lib/api";
 
 export interface ToastItem {
   id: string;
@@ -32,8 +32,8 @@ interface AppContextValue {
   toasts: ToastItem[];
   notify: (toast: Omit<ToastItem, "id">) => void;
   dismissToast: (id: string) => void;
-  apiBaseUrl: string;
   apiStatus: "checking" | "healthy" | "offline";
+  writesEnabled: boolean | null;
   apiVersion: number;
   refreshApiConnection: () => void;
 }
@@ -41,6 +41,7 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 const THEME_KEY = "relaygrid.theme";
 const COLLAPSED_KEY = "relaygrid.sidebar_collapsed";
+const LEGACY_BASE_URL_KEY = "relaygrid.api_base_url";
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemeMode>("dark");
@@ -48,8 +49,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [commandOpen, setCommandOpen] = useState(false);
   const [sendEventOpen, setSendEventOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [apiBaseUrl, setApiBaseUrlState] = useState("");
   const [apiStatus, setApiStatus] = useState<"checking" | "healthy" | "offline">("checking");
+  const [writesEnabled, setWritesEnabled] = useState<boolean | null>(null);
   const [apiVersion, setApiVersion] = useState(0);
 
   useEffect(() => {
@@ -57,41 +58,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const activeTheme: ThemeMode = savedTheme === "light" || savedTheme === "dark" ? savedTheme : "dark";
     document.documentElement.setAttribute("data-theme", activeTheme);
     const collapsed = window.localStorage.getItem(COLLAPSED_KEY) === "1";
-    const base = getApiBaseUrl();
+    window.localStorage.removeItem(LEGACY_BASE_URL_KEY);
     const timer = window.setTimeout(() => {
       setThemeState(activeTheme);
       setSidebarCollapsed(collapsed);
-      setApiBaseUrlState(base);
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
 
   useEffect(() => {
+    return subscribeWritesEnabled((enabled) => {
+      setWritesEnabled(enabled);
+    });
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     let mounted = true;
-    const base = getApiBaseUrl();
 
-    if (!base) {
-      const timer = window.setTimeout(() => {
+    checkHealth(controller.signal)
+      .then(() => {
         if (!mounted) return;
-        setApiBaseUrlState("");
-        setApiStatus("offline");
-      }, 0);
-      return () => {
-        mounted = false;
-        window.clearTimeout(timer);
-      };
-    }
-
-    fetch(`${base}/health`, { signal: controller.signal })
-      .then((res) => {
-        if (!mounted) return;
-        setApiBaseUrlState(base);
-        setApiStatus(res.ok ? "healthy" : "offline");
+        setApiStatus("healthy");
       })
       .catch(() => {
         if (!mounted || controller.signal.aborted) return;
-        setApiBaseUrlState(base);
         setApiStatus("offline");
       });
 
@@ -146,6 +137,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const refreshApiConnection = useCallback(() => {
+    setApiStatus("checking");
     setApiVersion((v) => v + 1);
   }, []);
 
@@ -163,8 +155,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts,
       notify,
       dismissToast,
-      apiBaseUrl,
       apiStatus,
+      writesEnabled,
       apiVersion,
       refreshApiConnection,
     }),
@@ -179,8 +171,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts,
       notify,
       dismissToast,
-      apiBaseUrl,
       apiStatus,
+      writesEnabled,
       apiVersion,
       refreshApiConnection,
     ],

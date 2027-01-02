@@ -13,35 +13,26 @@ import type {
   TimeRange,
 } from "@/lib/types";
 
-const ENV_API_BASE_URL = process.env.NEXT_PUBLIC_RELAYGRID_API_URL?.trim() ?? "";
+export const PROXY_BASE_PATH = "/api/relaygrid";
+export const WRITES_ENABLED_HEADER = "X-RelayGrid-Writes-Enabled";
 
-function isLocalHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+type WritesEnabledListener = (enabled: boolean) => void;
+const writesEnabledListeners = new Set<WritesEnabledListener>();
+
+export function subscribeWritesEnabled(listener: WritesEnabledListener): () => void {
+  writesEnabledListeners.add(listener);
+  return () => {
+    writesEnabledListeners.delete(listener);
+  };
 }
 
-export const DEFAULT_API_BASE_URL = ENV_API_BASE_URL;
-
-const STORAGE_BASE_URL_KEY = "relaygrid.api_base_url";
-let inMemoryApiKey = "";
-
-function normalizeHttpBaseUrl(raw: string): string | null {
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    const cleanPath = parsed.pathname.replace(/\/+$/, "");
-    return `${parsed.origin}${cleanPath}`;
-  } catch {
-    return null;
+function reportWritesHeader(headers: Headers): void {
+  const value = headers.get(WRITES_ENABLED_HEADER)?.trim().toLowerCase();
+  if (value !== "true" && value !== "false") return;
+  const enabled = value === "true";
+  for (const listener of writesEnabledListeners) {
+    listener(enabled);
   }
-}
-
-export function getDefaultApiBaseUrl(): string {
-  const configured = normalizeHttpBaseUrl(ENV_API_BASE_URL);
-  if (configured) return configured;
-  if (typeof window !== "undefined" && isLocalHostname(window.location.hostname)) {
-    return "http://localhost:8001";
-  }
-  return "";
 }
 
 export class ApiError extends Error {
@@ -58,36 +49,6 @@ export class ApiError extends Error {
     this.requestId = requestId;
     this.code = code;
   }
-}
-
-export function getApiBaseUrl(): string {
-  const fallback = getDefaultApiBaseUrl();
-  if (typeof window === "undefined") return fallback;
-  const stored = window.localStorage.getItem(STORAGE_BASE_URL_KEY);
-  return (stored ? normalizeHttpBaseUrl(stored) : null) ?? fallback;
-}
-
-export function setApiBaseUrl(url: string): void {
-  if (typeof window === "undefined") return;
-  const fallback = getDefaultApiBaseUrl();
-  const clean = normalizeHttpBaseUrl(url);
-  if (!clean || clean === fallback) {
-    window.localStorage.removeItem(STORAGE_BASE_URL_KEY);
-  } else {
-    window.localStorage.setItem(STORAGE_BASE_URL_KEY, clean);
-  }
-}
-
-export function isApiConfigured(): boolean {
-  return getApiBaseUrl().length > 0;
-}
-
-export function getSessionApiKey(): string {
-  return inMemoryApiKey;
-}
-
-export function setSessionApiKey(key: string): void {
-  inMemoryApiKey = key;
 }
 
 function parseErrorResponse(
@@ -129,42 +90,30 @@ function parseErrorResponse(
 async function request<T>(
   path: string,
   init: RequestInit = {},
-  options: { includeAuth?: boolean; baseUrl?: string } = {},
 ): Promise<{ data: T; status: number; requestId?: string }> {
-  const baseUrl = (options.baseUrl ?? getApiBaseUrl()).replace(/\/+$/, "");
-  if (!baseUrl) {
-    throw new ApiError(
-      0,
-      "Production API URL is not configured. Set NEXT_PUBLIC_RELAYGRID_API_URL in Vercel Environment Variables to your deployed HTTPS backend (see docs/deployment/production.md), or enter a backend URL in Settings.",
-    );
-  }
   const headers = new Headers(init.headers);
   if (init.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  if (options.includeAuth !== false) {
-    const key = getSessionApiKey();
-    if (key && !headers.has("X-API-Key")) {
-      headers.set("X-API-Key", key);
-    }
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "application/json");
   }
 
   let response: Response;
   try {
-    response = await fetch(`${baseUrl}${path}`, { ...init, headers });
+    response = await fetch(`${PROXY_BASE_PATH}${path}`, {
+      ...init,
+      headers,
+      cache: "no-store",
+    });
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") {
       throw error;
     }
-    const isHttpsToLocalHttp =
-      typeof window !== "undefined" &&
-      window.location.protocol === "https:" &&
-      /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(baseUrl);
-    const detail = isHttpsToLocalHttp
-      ? `Cannot call local HTTP API (${baseUrl}) from this HTTPS page (${window.location.origin}). Browsers block HTTPS → localhost requests via Private Network Access / Mixed Content. Open the local frontend (e.g. http://localhost:3001) or set NEXT_PUBLIC_RELAYGRID_API_URL to a public HTTPS backend.`
-      : `Unable to reach RelayGrid API at ${baseUrl}. Ensure the API is running on that port (uvicorn app.receiver.main:app --port 8001 or docker compose up -d) and allows this origin in RELAYGRID_CORS_ORIGINS.`;
-    throw new ApiError(0, detail);
+    throw new ApiError(0, "Unable to reach the RelayGrid frontend proxy.");
   }
+
+  reportWritesHeader(response.headers);
 
   const requestId = response.headers.get("X-Request-ID") ?? undefined;
   let parsed: unknown = null;
@@ -180,10 +129,14 @@ async function request<T>(
   if (!response.ok) {
     const fallback =
       response.status === 401
-        ? "Authentication required. Configure your in-memory API key in Settings or enable RELAYGRID_AUTH_DISABLED=true for local development."
-        : response.status === 503
-          ? "RelayGrid API is reachable, but the database or schema is not ready. Run python -m app.db.migrate and verify PostgreSQL."
-          : `RelayGrid API returned HTTP ${response.status}`;
+        ? "Authentication required. Set RELAYGRID_API_KEY on the server or enable RELAYGRID_AUTH_DISABLED=true for local development."
+        : response.status === 502
+          ? "RelayGrid backend is unreachable. Check that the API is running and RELAYGRID_API_URL is configured on the server."
+          : response.status === 503
+            ? "RelayGrid API is reachable, but the database or schema is not ready. Run python -m app.db.migrate and verify PostgreSQL."
+            : response.status === 504
+              ? "RelayGrid backend request timed out."
+              : `RelayGrid API returned HTTP ${response.status}`;
     const parsedError = parseErrorResponse(parsed, fallback);
     throw new ApiError(
       response.status,
@@ -196,13 +149,13 @@ async function request<T>(
   return { data: parsed as T, status: response.status, requestId };
 }
 
-export async function checkHealth(baseUrl?: string, signal?: AbortSignal): Promise<HealthResponse> {
-  const { data } = await request<HealthResponse>("/health", { signal }, { includeAuth: false, baseUrl });
+export async function checkHealth(signal?: AbortSignal): Promise<HealthResponse> {
+  const { data } = await request<HealthResponse>("/health", { signal });
   return data;
 }
 
-export async function checkReady(baseUrl?: string, signal?: AbortSignal): Promise<ReadyResponse> {
-  const { data } = await request<ReadyResponse>("/ready", { signal }, { includeAuth: false, baseUrl });
+export async function checkReady(signal?: AbortSignal): Promise<ReadyResponse> {
+  const { data } = await request<ReadyResponse>("/ready", { signal });
   return data;
 }
 

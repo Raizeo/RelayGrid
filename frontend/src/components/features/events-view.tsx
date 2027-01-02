@@ -19,7 +19,8 @@ import {
 const PAGE_SIZE = 25;
 
 export function EventsView() {
-  const { setSendEventOpen, apiVersion } = useApp();
+  const { setSendEventOpen, apiVersion, writesEnabled } = useApp();
+  const writesDisabled = writesEnabled === false;
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [status, setStatus] = useState("all");
@@ -29,10 +30,13 @@ export function EventsView() {
   const [offset, setOffset] = useState(0);
   const [items, setItems] = useState<ApiEvent[]>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState<ApiEvent | null>(null);
+
+  const requestKey = `${offset}|${status}|${eventType}|${debouncedQuery}|${dateRange}|${sort}|${reload}|${apiVersion}`;
+  const loading = loadedKey !== requestKey;
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -73,11 +77,11 @@ export function EventsView() {
         setError(err instanceof ApiError ? err.detail : "Could not load events.");
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(requestKey);
       });
 
     return () => controller.abort();
-  }, [offset, status, eventType, debouncedQuery, dateRange, sort, reload, apiVersion]);
+  }, [offset, status, eventType, debouncedQuery, dateRange, sort, reload, apiVersion, requestKey]);
 
   const hasFilters =
     searchInput.trim() !== "" ||
@@ -112,7 +116,17 @@ export function EventsView() {
             >
               <RefreshCw size={14} className={loading ? "spin" : ""} /> Refresh
             </button>
-            <button type="button" className="btn btn-primary" onClick={() => setSendEventOpen(true)}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={writesDisabled}
+              title={
+                writesDisabled
+                  ? "Writes are disabled on this proxy (set RELAYGRID_PROXY_ALLOW_WRITES=true)."
+                  : undefined
+              }
+              onClick={() => setSendEventOpen(true)}
+            >
               <Plus size={14} /> Send event
             </button>
           </>
@@ -211,7 +225,17 @@ export function EventsView() {
                   Reset filters
                 </button>
               ) : (
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => setSendEventOpen(true)}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={writesDisabled}
+                  title={
+                    writesDisabled
+                      ? "Writes are disabled on this proxy (set RELAYGRID_PROXY_ALLOW_WRITES=true)."
+                      : undefined
+                  }
+                  onClick={() => setSendEventOpen(true)}
+                >
                   <Plus size={13} /> Send event
                 </button>
               )

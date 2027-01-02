@@ -18,12 +18,14 @@ export function EventDrawer({
   onClose: () => void;
   onReplayed?: (newEvent: ApiEvent) => void;
 }) {
-  const { notify } = useApp();
+  const { notify, writesEnabled } = useApp();
+  const writesDisabled = writesEnabled === false;
   const [attempts, setAttempts] = useState<ApiAttempt[]>([]);
-  const [loadingAttempts, setLoadingAttempts] = useState(true);
+  const [loadedEventId, setLoadedEventId] = useState<string | null>(null);
   const [attemptError, setAttemptError] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [replaying, setReplaying] = useState(false);
+  const loadingAttempts = loadedEventId !== event.id;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -46,7 +48,7 @@ export function EventDrawer({
         setAttemptError(err instanceof ApiError ? err.detail : "Could not load delivery attempts.");
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoadingAttempts(false);
+        if (!controller.signal.aborted) setLoadedEventId(event.id);
       });
     return () => controller.abort();
   }, [event.id]);
@@ -107,12 +109,23 @@ export function EventDrawer({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
+                disabled={writesDisabled}
+                title={
+                  writesDisabled
+                    ? "Writes are disabled on this proxy (set RELAYGRID_PROXY_ALLOW_WRITES=true)."
+                    : undefined
+                }
                 onClick={() => setConfirmOpen(true)}
               >
                 <RefreshCw size={13} />
                 Replay event
               </button>
             </div>
+            {writesDisabled && (
+              <p style={{ marginTop: -8, marginBottom: 14, fontSize: 11.5, color: "var(--muted)" }}>
+                Replay is disabled while the proxy is in read-only mode (<code>RELAYGRID_PROXY_ALLOW_WRITES</code> is unset).
+              </p>
+            )}
 
             <div className="kv-list" style={{ marginBottom: 18 }}>
               <div className="kv-row">

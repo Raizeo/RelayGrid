@@ -3,14 +3,14 @@
 This guide covers deploying RelayGrid with the Next.js console on **Vercel** (`https://relaygrid-frontend.vercel.app/`) and the **FastAPI API**, **background worker**, and **PostgreSQL 16** database on a dedicated HTTPS backend host.
 
 > [!IMPORTANT]
-> No backend URL is hardcoded or invented in this repository. Vercel must be configured with the real HTTPS URL of your deployed `relaygrid-api` service via `NEXT_PUBLIC_RELAYGRID_API_URL`.
+> No backend URL is hardcoded or invented in this repository. Vercel must be configured with the real HTTPS URL of your deployed `relaygrid-api` service via the **server-only** `RELAYGRID_API_URL` variable (breaking change from `NEXT_PUBLIC_RELAYGRID_API_URL`).
 
 ## Production Architecture
 
 ```mermaid
 flowchart LR
-    Browser["Operator Browser"] -->|"HTTPS"| Vercel["Vercel Frontend<br/>relaygrid-frontend.vercel.app"]
-    Browser -->|"HTTPS + X-API-Key<br/>(CORS restricted)"| API["FastAPI Service<br/>relaygrid-api"]
+    Browser["Operator Browser"] -->|"HTTPS (same-origin)"| Vercel["Vercel Frontend<br/>/api/relaygrid proxy"]
+    Vercel -->|"HTTPS + server-injected X-API-Key"| API["FastAPI Service<br/>relaygrid-api"]
     API -->|"DATABASE_URL (TLS)"| DB[("PostgreSQL 16<br/>relaygrid-db")]
     Migrate["Migration Job<br/>app.db.migrate"] -.->|"Advisory Lock"| DB
     Worker["Background Worker<br/>app.worker.main"] -->|"FOR UPDATE SKIP LOCKED"| DB
@@ -68,10 +68,12 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
 
 | Variable | Value | Scope |
 | --- | --- | --- |
-| `NEXT_PUBLIC_RELAYGRID_API_URL` | `https://<your-deployed-api-domain>` | **Production** (no trailing slash) |
+| `RELAYGRID_API_URL` | `https://<your-deployed-api-domain>` | **Production** (server-only, no trailing slash) |
+| `RELAYGRID_API_KEY` | Same secret as backend (optional) | **Production** (server-only, private deployments only) |
+| `RELAYGRID_PROXY_ALLOW_WRITES` | `true` (optional; unset for read-only) | **Production** (private deployments only) |
 
 > [!CAUTION]
-> **Never** put `DATABASE_URL`, `POSTGRES_PASSWORD`, `RELAYGRID_API_KEY`, or signing secrets in any `NEXT_PUBLIC_*` variable or commit them to Git. Any `NEXT_PUBLIC_*` variable is embedded in client JavaScript.
+> **Never** put `DATABASE_URL`, `POSTGRES_PASSWORD`, `RELAYGRID_API_KEY`, or signing secrets in any `NEXT_PUBLIC_*` variable or commit them to Git. Any `NEXT_PUBLIC_*` variable is embedded in client JavaScript. The proxy's `Origin` check is CSRF protection, not user authentication — keep any keyed deployment private.
 
 ## Migrations, Health, and Worker Lifecycle
 
@@ -108,7 +110,7 @@ curl -i -X POST "<API_URL>/webhooks/test" \
 curl -sf "<API_URL>/v1/system/info" -H "X-API-Key: <RELAYGRID_API_KEY>"
 ```
 
-Then open `https://relaygrid-frontend.vercel.app/settings`, enter your `RELAYGRID_API_KEY` (held strictly in tab memory until server-side proxy `#40` lands), and click **Save & test connection**.
+Then open `https://relaygrid-frontend.vercel.app/settings` and click **Test connection** to verify `/health` and `/ready` through the server-side proxy.
 
 You can run the same checks automatically with [`scripts/verify_production.sh`](../../scripts/verify_production.sh):
 
@@ -125,12 +127,12 @@ RELAYGRID_API_KEY="<RELAYGRID_API_KEY>" \
    - **Render:** Open `relaygrid-api` / `relaygrid-worker` → *Events* → click **Rollback** on the last known healthy deploy.
    - **Docker Compose:** Check out the previous known-good Git commit/tag and run `docker compose -f infrastructure/production/docker-compose.prod.yml --env-file infrastructure/production/.env.production up -d --build api worker`.
 2. **Database migrations:** Current migrations (`0001_durable_delivery.sql`, `0002_trace_context.sql`) are **additive**, so rolling back the API or worker code does not require dropping columns or tables. Never run destructive rollbacks without a verified `pg_dump` backup.
-3. **Frontend rollback (Vercel):** Open the Vercel project → *Deployments* → choose the previous healthy deployment → **Promote to Production**. If rolling back after changing `NEXT_PUBLIC_RELAYGRID_API_URL`, verify the target deployment's env vars match.
-4. **Secret rotation:** Update `RELAYGRID_API_KEY` on the API service first; active sessions receive `401` immediately until operators re-enter the new key.
+3. **Frontend rollback (Vercel):** Open the Vercel project → *Deployments* → choose the previous healthy deployment → **Promote to Production**. If rolling back after changing `RELAYGRID_API_URL`, verify the target deployment's env vars match.
+4. **Secret rotation:** Update `RELAYGRID_API_KEY` on both the API service and the frontend server environment (Vercel).
 
 ## Local Development
 
-Local development is unchanged: copy `.env.example` to `.env` (with `RELAYGRID_AUTH_DISABLED=true` for local-only dev) and `frontend/.env.example` to `frontend/.env.local`. On `localhost` / `127.0.0.1`, the frontend continues to default to `http://localhost:8001`. On hosted domains (like Vercel), the frontend **never** falls back to `http://localhost:8001` if `NEXT_PUBLIC_RELAYGRID_API_URL` is unset.
+Local development uses `frontend/.env.local` copied from `frontend/.env.example` with `RELAYGRID_API_URL=http://127.0.0.1:8001` (and optionally `RELAYGRID_PROXY_ALLOW_WRITES=true` for creating/replaying events locally). Set `RELAYGRID_AUTH_DISABLED=true` in the backend `.env` for local-only dev, or set matching `RELAYGRID_API_KEY` values in both `.env` and `frontend/.env.local`.
 
 ## Required Maintainer Interventions
 
@@ -139,6 +141,6 @@ The repository cannot provision external accounts or secrets autonomously. To co
 1. **Choose hosting & provision PostgreSQL + API + worker:**
    - **Render:** Connect the repo in Render → *New Blueprint* → select `render.yaml` → approve billing/plan → supply `DELIVERY_URL` → copy the generated `relaygrid-api` HTTPS URL and `RELAYGRID_API_KEY`.
    - **VPS:** Provision a Linux host with Docker + Caddy/Nginx TLS, copy `infrastructure/production/.env.production.example` to `.env.production`, fill in secrets and `DELIVERY_URL`, and run `docker compose -f infrastructure/production/docker-compose.prod.yml --env-file infrastructure/production/.env.production up -d --build`.
-2. **Configure Vercel:** Set `NEXT_PUBLIC_RELAYGRID_API_URL` to the real HTTPS API URL under *Project → Settings → Environment Variables → Production*, then trigger a redeploy.
+2. **Configure Vercel:** Set `RELAYGRID_API_URL` (and, only for private deployments, `RELAYGRID_API_KEY` and `RELAYGRID_PROXY_ALLOW_WRITES`) under *Project → Settings → Environment Variables → Production*, then trigger a redeploy.
 3. **Restrict `/metrics` & rotate secrets:** Block public access to `/metrics` at your ingress/firewall and store `RELAYGRID_API_KEY` in a password manager.
-4. **Long-term auth hardening:** Prioritize issue `#40` (server-side Next.js proxy boundary) so operators do not paste `RELAYGRID_API_KEY` into the browser console.
+4. **Keep keyed deployments private:** The Next.js proxy prevents `RELAYGRID_API_KEY` from leaking to the browser, but does not add user login. Put private operator consoles behind SSO, VPN, or Vercel Deployment Protection.

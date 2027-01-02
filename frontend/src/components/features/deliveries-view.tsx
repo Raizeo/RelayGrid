@@ -26,10 +26,13 @@ export function DeliveriesView() {
   const [attempts, setAttempts] = useState<ConsoleAttemptItem[]>([]);
   const [total, setTotal] = useState(0);
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const [selectedEvent, setSelectedEvent] = useState<ApiEvent | null>(null);
+
+  const requestKey = `${offset}|${statusFilter}|${reload}|${apiVersion}`;
+  const loading = loadedKey !== requestKey;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -57,11 +60,11 @@ export function DeliveriesView() {
         setError(err instanceof ApiError ? err.detail : "Could not load delivery attempts.");
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(requestKey);
       });
 
     return () => controller.abort();
-  }, [offset, statusFilter, reload, apiVersion]);
+  }, [offset, statusFilter, reload, apiVersion, requestKey]);
 
   const openEvent = async (eventId: string) => {
     try {

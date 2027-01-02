@@ -45,9 +45,12 @@ export function DestinationsView() {
   const { apiVersion } = useApp();
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
+
+  const requestKey = `${reload}|${apiVersion}`;
+  const loading = loadedKey !== requestKey;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -66,10 +69,10 @@ export function DestinationsView() {
         setError(err instanceof ApiError ? err.detail : "Could not load active destination info.");
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setLoadedKey(requestKey);
       });
     return () => controller.abort();
-  }, [reload, apiVersion]);
+  }, [reload, apiVersion, requestKey]);
 
   const targetHealth =
     summary && summary.delivery_rate !== null
