@@ -184,6 +184,16 @@ def register_error_handlers(app: FastAPI) -> None:
             headers=exc.headers,
         )
 
+    @app.exception_handler(RecursionError)
+    async def recursion_exception_handler(request: Request, _exc: RecursionError):
+        request_id = resolve_request_id(request)
+        return build_error_response(
+            status_code=422,
+            code=ErrorCode.VALIDATION_ERROR,
+            message="Event payload exceeds maximum nesting depth",
+            request_id=request_id,
+        )
+
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
         request_id = resolve_request_id(request)
