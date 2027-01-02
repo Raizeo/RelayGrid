@@ -16,3 +16,6 @@ htmlcov/
 
 # OS
 .DS_Store
+
+# Benchmarks
+benchmarks/results/

@@ -726,7 +726,7 @@ curl -fsS http://127.0.0.1:8001/ready
 From the repository root:
 
 ```bash
-ruff check app tests
+ruff check app benchmarks tests
 pytest
 ```
 
@@ -763,6 +763,10 @@ npm run lint
 npx tsc --noEmit
 npm run build
 ```
+
+### Run the benchmarks
+
+`python -m benchmarks ingest` and `python -m benchmarks deliver` measure throughput, latency, the connection pool, and memory against a local PostgreSQL. See [benchmarks/README.md](benchmarks/README.md).
 
 ## Roadmap
 

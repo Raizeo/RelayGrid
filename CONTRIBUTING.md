@@ -167,7 +167,7 @@ Use a Conventional Commit prefix such as `feat:`, `fix:`, `docs:`, `test:`,
 
    ```bash
    # Backend (from the repository root)
-   ruff check app tests
+   ruff check app benchmarks tests
    pytest
 
    # Frontend (from frontend/)
@@ -183,7 +183,7 @@ Use a Conventional Commit prefix such as `feat:`, `fix:`, `docs:`, `test:`,
 
 ## Code quality standards
 
-- **Python:** follow the existing FastAPI and SQLAlchemy patterns, use clear types and names, and keep `ruff check app tests` clean.
+- **Python:** follow the existing FastAPI and SQLAlchemy patterns, use clear types and names, and keep `ruff check app benchmarks tests` clean.
 - **TypeScript and React:** follow the existing Next.js structure and types; keep `npm run lint`, `npx tsc --noEmit`, and the production build clean.
 - **API design:** preserve existing contracts where possible, validate inputs, use consistent response and error shapes, and document new endpoints or parameters.
 - **Database changes:** add migrations for schema changes, make them safe for existing data, and test upgrade behaviour. Do not rely on recreating a developer database.
