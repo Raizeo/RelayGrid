@@ -137,6 +137,8 @@ def on_stdin(line_received, closed) -> None:
 def run_worker(database: DatabaseProbe, ready_file: Path) -> None:
     from app.worker import main as worker
 
+    # No setting turns the health server off, and another worker may use its port.
+    worker.WORKER_HEALTH_PORT = 0
     on_stdin(database.reset, worker.stopping.set)
     ready_file.touch()
     worker.run_worker()

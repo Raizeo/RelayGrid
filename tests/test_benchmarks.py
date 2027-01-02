@@ -1,8 +1,10 @@
 import asyncio
+import importlib
 import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -10,6 +12,7 @@ from jsonschema import Draft202012Validator
 from sqlalchemy.engine import make_url
 
 from benchmarks import __main__ as cli
+from benchmarks import probe
 from benchmarks.harness import (
     BenchmarkError,
     child_environment,
@@ -151,6 +154,18 @@ def test_child_processes_do_not_inherit_relaygrid_settings(monkeypatch):
     assert environment["WORKER_CONCURRENCY"] == "2"
     assert environment["PYTHON_DOTENV_DISABLED"] == "1"
     assert not {"OTEL_EXPORTER_OTLP_ENDPOINT", "DELIVERY_SIGNING_SECRET"} & environment.keys()
+
+
+def test_worker_under_test_opens_no_health_port(monkeypatch, tmp_path):
+    worker = importlib.import_module("app.worker.main")
+    servers = []
+    monkeypatch.setattr(worker, "WORKER_HEALTH_PORT", worker.WORKER_HEALTH_PORT)
+    monkeypatch.setattr(worker, "run_worker", lambda: servers.append(worker.start_worker_health_server()))
+    monkeypatch.setattr(probe, "on_stdin", lambda *_: None)
+
+    probe.run_worker(SimpleNamespace(reset=None), tmp_path / "ready")
+
+    assert servers == [None]
 
 
 def test_only_benchmark_events_can_be_deleted():
