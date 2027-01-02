@@ -538,3 +538,266 @@ def test_replay_retry_works_after_the_source_event_was_deleted(client, database)
     retried = replay(client, event_id, "retry")
     assert (retried.status_code, retried.json()["id"]) == (200, replay_id)
     assert replay(client, event_id, "new").status_code == 404
+
+
+def test_batch_ingest_all_accepted_returns_202_and_stable_indices(client):
+    response = client.post(
+        "/v1/events/batch",
+        headers={"X-Request-ID": "batch-ok"},
+        json={
+            "items": [
+                {"event_type": "order.created", "payload": {"id": 1}, "idempotency_key": "batch-k1"},
+                {"event_type": " order.paid ", "payload": {"id": 2}},
+            ]
+        },
+    )
+    assert response.status_code == 202
+    assert response.headers["X-Request-ID"] == "batch-ok"
+    body = response.json()
+    assert body["summary"] == {
+        "total": 2,
+        "accepted": 2,
+        "duplicate": 0,
+        "conflict": 0,
+        "rejected": 0,
+        "error": 0,
+    }
+    assert [item["index"] for item in body["results"]] == [0, 1]
+    assert all(item["outcome"] == "accepted" and item["status_code"] == 202 for item in body["results"])
+    assert all(UUID(item["event_id"]) for item in body["results"])
+    assert client.get("/v1/events").json()["total"] == 2
+
+
+def test_batch_ingest_mixed_outcomes_preserves_valid_items_without_leaking_values(client, monkeypatch):
+    monkeypatch.setattr(receiver, "MAX_EVENT_PAYLOAD_BYTES", 128)
+    first = client.post(
+        "/v1/events",
+        headers={"Idempotency-Key": "batch-existing"},
+        json={"event_type": "user.created", "payload": {"secret": "orig_secret"}},
+    )
+    assert first.status_code == 202
+    existing_id = first.json()["id"]
+
+    response = client.post(
+        "/v1/events/batch",
+        json={
+            "items": [
+                # 0: valid new event
+                {"event_type": "order.created", "payload": {"ok": True}, "idempotency_key": "batch-new-1"},
+                # 1: duplicate of pre-existing event (key order differs)
+                {"event_type": "user.created", "payload": {"secret": "orig_secret"}, "idempotency_key": "batch-existing"},
+                # 2: conflict against pre-existing event
+                {"event_type": "user.created", "payload": {"secret": "diff_secret"}, "idempotency_key": "batch-existing"},
+                # 3: missing event_type
+                {"payload": {"secret": "bad_item_secret"}},
+                # 4: oversized payload
+                {"event_type": "big.event", "payload": {"blob": "x" * 200}},
+                # 5: invalid idempotency_key
+                {"event_type": "bad.key", "payload": {}, "idempotency_key": "bad key"},
+                # 6: duplicate of index 0 inside same batch
+                {"event_type": "order.created", "payload": {"ok": True}, "idempotency_key": "batch-new-1"},
+                # 7: conflict against index 0 inside same batch
+                {"event_type": "order.created", "payload": {"ok": False}, "idempotency_key": "batch-new-1"},
+                # 8: extra forbidden field
+                {"event_type": "extra.field", "payload": {}, "unexpected": "secret_extra"},
+            ]
+        },
+    )
+    assert response.status_code == 207
+    body = response.json()
+    assert body["summary"] == {
+        "total": 9,
+        "accepted": 1,
+        "duplicate": 2,
+        "conflict": 2,
+        "rejected": 4,
+        "error": 0,
+    }
+    results = body["results"]
+    assert [r["index"] for r in results] == list(range(9))
+    assert results[0]["outcome"] == "accepted"
+    assert results[1]["outcome"] == "duplicate"
+    assert results[1]["event_id"] == existing_id
+    assert results[2]["outcome"] == "conflict"
+    assert results[2]["status_code"] == 409
+    assert results[2]["error"]["code"] == "conflict"
+    assert results[3]["outcome"] == "rejected"
+    assert results[3]["status_code"] == 422
+    assert results[4]["outcome"] == "rejected"
+    assert results[4]["status_code"] == 413
+    assert results[4]["error"]["code"] == "payload_too_large"
+    assert results[5]["outcome"] == "rejected"
+    assert results[5]["status_code"] == 422
+    assert results[6]["outcome"] == "duplicate"
+    assert results[6]["event_id"] == results[0]["event_id"]
+    assert results[7]["outcome"] == "conflict"
+    assert results[7]["status_code"] == 409
+    assert results[8]["outcome"] == "rejected"
+    assert results[8]["status_code"] == 422
+
+    # Zero sensitive values leaked in batch error details.
+    assert "orig_secret" not in response.text
+    assert "diff_secret" not in response.text
+    assert "bad_item_secret" not in response.text
+    assert "secret_extra" not in response.text
+    assert client.get("/v1/events").json()["total"] == 2
+
+
+def test_batch_ingest_all_duplicates_returns_200(client):
+    first = client.post(
+        "/v1/events/batch",
+        json={"items": [{"event_type": "a", "payload": {"n": 1}, "idempotency_key": "dup-b1"}]},
+    )
+    assert first.status_code == 202
+    retry = client.post(
+        "/v1/events/batch",
+        json={"items": [{"event_type": "a", "payload": {"n": 1}, "idempotency_key": "dup-b1"}]},
+    )
+    assert retry.status_code == 200
+    assert retry.json()["summary"]["duplicate"] == 1
+    assert retry.json()["results"][0]["event_id"] == first.json()["results"][0]["event_id"]
+
+
+def test_batch_ingest_rejects_empty_oversized_and_malformed_envelopes(client, monkeypatch):
+    monkeypatch.setattr(receiver, "MAX_EVENT_BATCH_SIZE", 2)
+
+    oversized = client.post(
+        "/v1/events/batch",
+        headers={"X-Request-ID": "batch-big"},
+        json={
+            "items": [
+                {"event_type": "e1", "payload": {}},
+                {"event_type": "e2", "payload": {}},
+                {"event_type": "e3", "payload": {}},
+            ]
+        },
+    )
+    assert oversized.status_code == 413
+    assert oversized.headers["X-Request-ID"] == "batch-big"
+    assert oversized.json()["error"]["code"] == "payload_too_large"
+
+    for payload in (
+        {"items": []},
+        {},
+        {"items": "not-a-list"},
+        {"items": [{"event_type": "e", "payload": {}}], "extra": 1},
+        [{"event_type": "e", "payload": {}}],
+    ):
+        resp = client.post("/v1/events/batch", json=payload)
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "validation_error"
+
+    nan_resp = client.post(
+        "/v1/events/batch",
+        headers={"Content-Type": "application/json"},
+        content='{"items":[{"event_type":"e","payload":{"x":NaN}}]}',
+    )
+    assert nan_resp.status_code == 422
+    assert client.get("/v1/events").json()["total"] == 0
+
+
+def test_batch_ingest_handles_integrity_error_race_per_item(database, monkeypatch):
+    with database() as db:
+        existing = receiver.create_event(
+            receiver.EventCreate(event_type="order.created", payload={"id": 1}),
+            request(),
+            Response(),
+            "batch-race-key",
+            db,
+            None,
+        )
+        real_scalar = db.scalar
+        state = {"skip": True}
+
+        def simulate_race(stmt, *args, **kwargs):
+            if state["skip"]:
+                state["skip"] = False
+                return None
+            return real_scalar(stmt, *args, **kwargs)
+
+        monkeypatch.setattr(db, "scalar", simulate_race)
+        dup_results = receiver._process_batch(
+            db,
+            [{"event_type": "order.created", "payload": {"id": 1}, "idempotency_key": "batch-race-key"}],
+            "batch-race-dup",
+        )
+        assert dup_results[0].outcome == "duplicate"
+        assert dup_results[0].event_id == existing.id
+
+        state["skip"] = True
+        conflict_results = receiver._process_batch(
+            db,
+            [{"event_type": "order.created", "payload": {"id": 2}, "idempotency_key": "batch-race-key"}],
+            "batch-race-conflict",
+        )
+        assert conflict_results[0].outcome == "conflict"
+        assert conflict_results[0].status_code == 409
+
+
+def test_batch_ingest_returns_503_on_operational_db_outage(client, monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    def fail_save(*_args, **_kwargs):
+        raise OperationalError("INSERT", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(receiver, "save_event", fail_save)
+    response = client.post(
+        "/v1/events/batch",
+        headers={"X-Request-ID": "batch-outage"},
+        json={"items": [{"event_type": "order.created", "payload": {"secret": "s3cr3t"}}]},
+    )
+    assert response.status_code == 503
+    assert response.headers["X-Request-ID"] == "batch-outage"
+    assert "s3cr3t" not in response.text
+    assert "s3cr3t" not in caplog.text
+    assert "event_batch_db_unavailable" in caplog.text
+
+
+def test_batch_ingest_records_bounded_metrics(client):
+    from prometheus_client import REGISTRY
+
+    def metric_val(outcome: str) -> float:
+        val = REGISTRY.get_sample_value("relaygrid_events_ingested_total", {"outcome": outcome})
+        return 0.0 if val is None else float(val)
+
+    before = {o: metric_val(o) for o in ("accepted", "duplicate", "conflict", "rejected")}
+    resp = client.post(
+        "/v1/events/batch",
+        json={
+            "items": [
+                {"event_type": "m.ok", "payload": {}, "idempotency_key": "batch-metric-k"},
+                {"event_type": "m.ok", "payload": {}, "idempotency_key": "batch-metric-k"},
+                {"event_type": "m.other", "payload": {}, "idempotency_key": "batch-metric-k"},
+                {"payload": {}},
+            ]
+        },
+    )
+    assert resp.status_code == 207
+    assert metric_val("accepted") == before["accepted"] + 1
+    assert metric_val("duplicate") == before["duplicate"] + 1
+    assert metric_val("conflict") == before["conflict"] + 1
+    assert metric_val("rejected") == before["rejected"] + 1
+
+
+def test_batch_ingest_requires_api_key_when_enabled(database, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    def get_test_db():
+        with database() as db:
+            yield db
+
+    monkeypatch.setenv("RELAYGRID_API_KEY", "batch-secret")
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "false")
+    monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
+    with TestClient(receiver.app) as auth_client:
+        unauth = auth_client.post(
+            "/v1/events/batch",
+            json={"items": [{"event_type": "a", "payload": {}}]},
+        )
+        assert unauth.status_code == 401
+        ok = auth_client.post(
+            "/v1/events/batch",
+            headers={"X-API-Key": "batch-secret"},
+            json={"items": [{"event_type": "a", "payload": {}}]},
+        )
+        assert ok.status_code == 202
