@@ -70,6 +70,7 @@ class WorkerSettings:
     health_max_stall_seconds: float = 35.0
     queue_metrics_refresh_seconds: float = 15.0
     event_retention_days: int = 30
+    idempotency_tombstone_retention_days: int = 90
     event_retention_batch_size: int = 100
     event_retention_interval_seconds: float = 60.0
     # repr=False keeps the secret out of logged or printed settings.
@@ -378,6 +379,9 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         ),
         event_retention_days=_parse_int(
             env, "EVENT_RETENTION_DAYS", 30, min_value=0, max_value=36500
+        ),
+        idempotency_tombstone_retention_days=_parse_int(
+            env, "IDEMPOTENCY_TOMBSTONE_RETENTION_DAYS", 90, min_value=0, max_value=36500
         ),
         event_retention_batch_size=_parse_int(
             env, "EVENT_RETENTION_BATCH_SIZE", 100, min_value=1, max_value=10_000

@@ -34,6 +34,20 @@ def payload_sha256(payload: Any) -> str:
     return hashlib.sha256(canonical_payload(_as_stored(payload)).encode("utf-8")).hexdigest()
 
 
+def request_fingerprint(event_type: str, schema_id: str | None, payload: Any) -> str:
+    """Match live JSON equality for integral floats, including negative zero."""
+    def normalize(value: Any) -> Any:
+        if isinstance(value, float) and value.is_integer():
+            return int(Decimal(repr(value)))
+        if isinstance(value, dict):
+            return {key: normalize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        return value
+
+    return payload_sha256([event_type, schema_id, normalize(payload)])
+
+
 def verify_payload(payload: Any, digest: str | None) -> bool | None:
     """``None`` when there is no stored digest to compare with (older rows)."""
     if digest is None:

@@ -17,15 +17,15 @@ from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
-from sqlalchemy import String, and_, cast, func, or_, select, text
+from sqlalchemy import String, and_, cast, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
-from app.db.models import AuditLog, DeliveryAttempt, Event
-from app.integrity import payload_sha256, verify_payload
+from app.db.models import AuditLog, DeliveryAttempt, Event, IdempotencyTombstone
+from app.integrity import payload_sha256, request_fingerprint, verify_payload
 from app.json_equality import json_equal
 from app.metrics import (
     EVENTS_INGESTED_TOTAL,
@@ -495,7 +495,10 @@ def metrics_endpoint(x_api_key: str | None = Header(default=None)):
     status_code=202,
     responses={
         401: {"model": ErrorEnvelope},
-        409: {"model": ErrorEnvelope},
+        409: {
+            "model": ErrorEnvelope,
+            "description": "Idempotency key conflicts with another request or refers to a purged event.",
+        },
         413: {"model": ErrorEnvelope},
         422: {"model": ErrorEnvelope},
     },
@@ -536,6 +539,36 @@ def create_event(
         existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
         if existing:
             return reuse(existing)
+
+        archived = db.get(IdempotencyTombstone, idempotency_key)
+        if archived is not None:
+            if db.get_bind().dialect.name == "postgresql":
+                now = db.scalar(select(func.now()))
+                expires = archived.expires_at
+            else:
+                # SQLite returns naive UTC timestamps.
+                now = datetime.now(timezone.utc)
+                expires = archived.expires_at.replace(tzinfo=timezone.utc)
+            if expires > now:
+                matches = (
+                    archived.request_fingerprint == request_fingerprint(
+                        event_data.event_type, event_data.schema_id, event_data.payload
+                    )
+                    and event_data.schema_version in (None, archived.schema_version)
+                )
+                record_ingestion("duplicate" if matches else "conflict")
+                raise HTTPException(
+                    status_code=409,
+                    detail="Original event expired; retry not queued" if matches
+                    else "Idempotency key already used with a different event payload",
+                )
+            # An expired key can be reused even if the bounded sweep has a backlog.
+            db.execute(
+                delete(IdempotencyTombstone).where(
+                    IdempotencyTombstone.idempotency_key == idempotency_key,
+                    IdempotencyTombstone.expires_at <= now,
+                ).execution_options(synchronize_session=False)
+            )
 
     schema_version = None
     if event_data.schema_id is not None:

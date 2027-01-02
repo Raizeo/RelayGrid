@@ -67,6 +67,19 @@ class Event(Base):
     schema_version = mapped_column(Integer, nullable=True)
 
 
+class IdempotencyTombstone(Base):
+    __tablename__ = "idempotency_tombstones"
+
+    idempotency_key = mapped_column(String(255), primary_key=True)
+    event_id = mapped_column(Uuid(as_uuid=True), nullable=False)
+    event_type = mapped_column(String(255), nullable=False)
+    schema_version = mapped_column(Integer)
+    request_fingerprint = mapped_column(String(64), nullable=False)
+    status = mapped_column(String(30), nullable=False)
+    archived_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    expires_at = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
 class EventSchemaVersion(Base):
     """Immutable. PostgreSQL rules ignore updates and deletes."""
 
