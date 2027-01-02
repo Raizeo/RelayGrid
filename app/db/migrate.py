@@ -1,9 +1,22 @@
+import re
 from pathlib import Path
 
 import psycopg
 from sqlalchemy.engine import make_url
 
 from app.db.database import DATABASE_URL
+
+MIGRATION_FILENAME_PATTERN = re.compile(r"^([0-9]{4})_[a-z0-9_]+\.sql$")
+ALLOWED_NON_SQL_FILES = frozenset({"README.md"})
+LEGACY_DUPLICATE_PREFIX_FILES: dict[str, frozenset[str]] = {
+    "0005": frozenset(
+        {
+            "0005_payload_digest.sql",
+            "0005_replay_idempotency.sql",
+            "0005_timestamp_invariants.sql",
+        }
+    ),
+}
 
 MIGRATIONS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -13,6 +26,53 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 """
 LOCK_SQL = "SELECT pg_advisory_lock(hashtext('relaygrid.migrations:' || current_schema()))"
 UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtext('relaygrid.migrations:' || current_schema()))"
+
+
+def validate_migration_filenames(migration_dir: Path) -> list[str]:
+    """Validate migration naming rules and forbid new duplicate 4-digit prefixes.
+
+    Returns the sorted list of validated migration filenames, or raises
+    ``ValueError`` with an actionable message.
+    """
+    entries = sorted(p for p in migration_dir.iterdir() if p.is_file())
+    sql_names: list[str] = []
+    by_prefix: dict[str, list[str]] = {}
+
+    for entry in entries:
+        if entry.suffix != ".sql":
+            if entry.name in ALLOWED_NON_SQL_FILES:
+                continue
+            raise ValueError(
+                f"Unexpected non-SQL file in migrations directory: {entry.name!r} "
+                f"(allowed: {sorted(ALLOWED_NON_SQL_FILES)})"
+            )
+        match = MIGRATION_FILENAME_PATTERN.fullmatch(entry.name)
+        if match is None:
+            raise ValueError(
+                f"Invalid migration filename {entry.name!r}; expected "
+                f"{MIGRATION_FILENAME_PATTERN.pattern}"
+            )
+        prefix = match.group(1)
+        by_prefix.setdefault(prefix, []).append(entry.name)
+        sql_names.append(entry.name)
+
+    for prefix, names in sorted(by_prefix.items()):
+        if len(names) <= 1:
+            continue
+        allowed = LEGACY_DUPLICATE_PREFIX_FILES.get(prefix)
+        if allowed is None:
+            raise ValueError(
+                f"Duplicate migration sequence prefix {prefix!r}: {names}. "
+                "Assign a unique 4-digit prefix."
+            )
+        extra = [name for name in names if name not in allowed]
+        if extra:
+            raise ValueError(
+                f"Unexpected file(s) using legacy duplicate prefix {prefix!r}: {extra}. "
+                "Do not add new migrations under a grandfathered prefix."
+            )
+
+    return sql_names
 
 
 def _dollar_tag(sql: str, pos: int) -> str | None:
