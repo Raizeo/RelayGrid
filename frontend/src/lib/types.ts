@@ -162,3 +162,29 @@ export interface ApiErrorEnvelope {
     details?: ApiErrorDetail[];
   };
 }
+
+export type AuditAction =
+  | "event.replayed"
+  | "destination.created"
+  | "destination.updated"
+  | "destination.deleted"
+  | "secret.rotated"
+  | "api_key.revoked";
+
+export interface ApiAuditLog {
+  id: string;
+  occurred_at: string;
+  action: AuditAction;
+  resource_type: string;
+  resource_id: string;
+  actor_id: string | null;
+  request_id: string | null;
+  metadata: Record<string, string>;
+}
+
+export interface AuditLogPageResponse {
+  items: ApiAuditLog[];
+  total: number;
+  limit: number;
+  offset: number;
+}
