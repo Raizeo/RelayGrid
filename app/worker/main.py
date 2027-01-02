@@ -45,6 +45,7 @@ from app.metrics import (
     metrics_enabled,
 )
 from app.settings import SettingsError, get_settings
+from app.worker.failure_alerts import FailureAlert, FailureAlerts
 
 _settings = get_settings()
 _worker_settings = _settings.worker
@@ -239,10 +240,16 @@ def parse_retry_after(header_value: str | None, now: datetime) -> datetime | Non
     return min(target, max_at)
 
 
-def claim_events(now: datetime | None = None, batch_size: int | None = None) -> list[tuple[UUID, UUID]]:
+def claim_events(
+    now: datetime | None = None,
+    batch_size: int | None = None,
+    *,
+    alerts: FailureAlerts | None = None,
+) -> list[tuple[UUID, UUID]]:
     """Claim due or lease-expired events and persist an in-flight attempt."""
     claimed: list[tuple[UUID, UUID]] = []
     traces: list[tuple[str | None, dict[str, str | int]]] = []
+    failed_alerts: list[FailureAlert] | None = [] if alerts is not None else None
     interrupted_count = 0
     exhausted_count = 0
     fresh_claimed = 0
@@ -292,6 +299,11 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                 event.processing_started_at = None
                 event.next_attempt_at = None
                 exhausted_count += 1
+                if failed_alerts is not None:
+                    failed_alerts.append(FailureAlert(
+                        event.id, event.event_type, event.attempts,
+                        DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED, effective_now,
+                    ))
                 continue
 
             event.attempts += 1
@@ -309,6 +321,10 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
             else:
                 fresh_claimed += 1
             traces.append((event.traceparent, trace_attributes(event)))
+
+    if alerts is not None and failed_alerts:
+        for alert in failed_alerts:
+            alerts.submit(alert)
 
     if metrics_enabled():
         if interrupted_count:
@@ -377,7 +393,12 @@ def trace_attributes(event: Event) -> dict[str, str | int]:
     return {"relaygrid.event.id": str(event.id), "relaygrid.attempt.number": event.attempts}
 
 
-def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None = None) -> None:
+def deliver_event(
+    event_id: UUID,
+    attempt_id: UUID,
+    client: httpx.Client | None = None,
+    alerts: FailureAlerts | None = None,
+) -> None:
     """Attempt one delivery, in the trace of the request that created the event."""
     with suppress_instrumentation(), SessionLocal() as db:
         event = db.get(Event, event_id)
@@ -387,7 +408,7 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
         context, attributes = telemetry.parent(event.traceparent), trace_attributes(event)
 
     with telemetry.span("relaygrid.deliver", SpanKind.CONSUMER, context=context, attributes=attributes) as span:
-        outcome = send_and_record(envelope, event_id, attempt_id, client)
+        outcome = send_and_record(envelope, event_id, attempt_id, client, alerts=alerts)
         if outcome:
             span.set_attribute("relaygrid.delivery.outcome", outcome)
             if outcome != "delivered":
@@ -460,7 +481,12 @@ def sign_body(body: bytes, secret: str) -> str:
 
 
 def send_and_record(
-    envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
+    envelope: dict[str, Any],
+    event_id: UUID,
+    attempt_id: UUID,
+    client: httpx.Client | None,
+    *,
+    alerts: FailureAlerts | None = None,
 ) -> str | None:
     """Returns the status of the attempt, or None if another worker has taken over."""
     owns_client = client is None
@@ -508,6 +534,7 @@ def send_and_record(
     elapsed_seconds = max(0.0, time.monotonic() - started)
     duration_ms = max(0, int(elapsed_seconds * 1000))
     outcome: str | None = None
+    alert: FailureAlert | None = None
     with SessionLocal() as db, db.begin():
         now = _db_now(db)
         event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
@@ -553,7 +580,15 @@ def send_and_record(
                 else error_code
             )
             event.next_attempt_at = None
+            if alerts is not None:
+                alert = FailureAlert(
+                    event.id, event.event_type, event.attempts,
+                    event.error_code or DeliveryErrorCode.NETWORK_ERROR, completed_at,
+                )
         outcome = attempt.status
+
+    if alerts is not None and alert is not None:
+        alerts.submit(alert)
 
     if outcome is not None and metrics_enabled():
         DELIVERY_ATTEMPTS_TOTAL.labels(outcome=outcome).inc()
@@ -632,11 +667,19 @@ def start_worker_health_server(port: int | None = None, addr: str | None = None)
     return server
 
 
-def _deliver_if_running(event_id: UUID, attempt_id: UUID, client: httpx.Client) -> None:
+def _deliver_if_running(
+    event_id: UUID,
+    attempt_id: UUID,
+    client: httpx.Client,
+    alerts: FailureAlerts | None = None,
+) -> None:
     """Do not start queued deliveries after shutdown has been requested."""
     if stopping.is_set():
         return
-    deliver_event(event_id, attempt_id, client)
+    if alerts is None:
+        deliver_event(event_id, attempt_id, client)
+    else:
+        deliver_event(event_id, attempt_id, client, alerts=alerts)
 
 
 def _record_delivery_future(future: Future[Any]) -> None:
@@ -713,9 +756,16 @@ def run_worker() -> None:
     )
     wait_for_pool = True
     next_retention_cleanup = 0.0
+    alerts = None
     try:
         metrics_server = start_worker_metrics_server()
         health_server = start_worker_health_server()
+        if _worker_settings.failure_alert_webhook_url:
+            alerts = FailureAlerts(
+                _worker_settings.failure_alert_webhook_url,
+                _worker_settings.failure_alert_cooldown_seconds,
+                build_network_policy(),
+            )
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
 
@@ -744,7 +794,7 @@ def run_worker() -> None:
                     refresh_queue_metrics()
 
                 claimed = claim_events(
-                    batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY)
+                    batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY), alerts=alerts,
                 )
                 mark_worker_heartbeat()
 
@@ -754,6 +804,7 @@ def run_worker() -> None:
                         event_id,
                         attempt_id,
                         client,
+                        alerts,
                     )
                     for event_id, attempt_id in claimed
                 ]
@@ -769,6 +820,9 @@ def run_worker() -> None:
 
     finally:
         pool.shutdown(wait=wait_for_pool, cancel_futures=True)
+
+        if alerts is not None:
+            alerts.close()
 
         if health_server is not None:
             health_server.shutdown()
