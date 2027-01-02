@@ -379,6 +379,40 @@ def test_worker_delivery_task_exception_increments_delivery_errors(monkeypatch):
     assert sample_value("relaygrid_worker_delivery_errors_total") == before + 1
 
 
+def test_run_worker_starts_metrics_server_once(monkeypatch):
+    """A duplicate start binds the metrics port twice and crashes the worker."""
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    starts = []
+
+    def start_metrics():
+        starts.append(1)
+        return None
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(worker, "start_worker_metrics_server", start_metrics)
+    monkeypatch.setattr(worker, "start_worker_health_server", lambda: None)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda client: None)
+    monkeypatch.setattr(
+        worker,
+        "claim_events",
+        lambda **kwargs: (worker.stopping.set(), [])[1],
+    )
+    worker.stopping.clear()
+    try:
+        worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    assert len(starts) == 1
+
+
 def test_worker_metrics_server_serves_and_stops_cleanly(monkeypatch):
     monkeypatch.delenv("METRICS_ENABLED", raising=False)
     assert worker.start_worker_metrics_server(port=0) is None
