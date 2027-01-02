@@ -16,6 +16,10 @@ EVENTS_INGESTED_TOTAL = Counter(
     labelnames=("outcome",),
 )
 
+INGESTION_OUTCOMES = ("accepted", "duplicate", "conflict", "rejected", "error")
+for _outcome in INGESTION_OUTCOMES:
+    EVENTS_INGESTED_TOTAL.labels(outcome=_outcome)
+
 EVENTS_REPLAYED_TOTAL = Counter(
     "relaygrid_events_replayed_total",
     "Total number of event replay requests by outcome.",

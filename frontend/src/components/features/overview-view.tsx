@@ -263,7 +263,7 @@ export function OverviewView() {
           description="Events that exhausted retries or hit permanent HTTP errors"
           className="panel"
           actions={
-            <Link href="/events" className="btn btn-ghost">
+            <Link href="/events?status=failed" className="btn btn-ghost">
               Inspect in Events <ArrowRight size={13} />
             </Link>
           }

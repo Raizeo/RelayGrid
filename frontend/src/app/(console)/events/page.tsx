@@ -1,5 +1,10 @@
+import { Suspense } from "react";
 import { EventsView } from "@/components/features/events-view";
 
 export default function EventsPage() {
-  return <EventsView />;
+  return (
+    <Suspense fallback={<p role="status">Loading events...</p>}>
+      <EventsView />
+    </Suspense>
+  );
 }

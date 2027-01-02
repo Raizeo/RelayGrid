@@ -1,0 +1,44 @@
+name: Contributor Inactivity Reminders
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run without posting comments or changing labels/assignments"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: contributor-inactivity-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out trusted default branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run inactivity sweep
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTRIBUTOR_BOT_DRY_RUN: ${{ inputs.dry_run || vars.CONTRIBUTOR_BOT_DRY_RUN || 'false' }}
+        run: |
+          PYTHONPATH=tools python3 -m contributor_bot.cli \
+            --config .github/contributor-bot.json \
+            --mode inactivity

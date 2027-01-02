@@ -80,6 +80,7 @@ def test_console_attempts_and_analytics_summary(client, database):
                     status="retry_scheduled",
                     started_at=now - timedelta(minutes=10),
                     completed_at=now - timedelta(minutes=10),
+                    next_retry_at=now - timedelta(minutes=9),
                     response_status=503,
                     error="Destination returned HTTP 503",
                     duration_ms=640,

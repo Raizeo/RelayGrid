@@ -47,6 +47,28 @@ stateDiagram-v2
 
 Note: Replaying an event via `POST /v1/events/{id}/replay` creates a **new** `pending` event rather than mutating the original terminal event.
 
+## State-Dependent Timestamp Invariants
+
+PostgreSQL (`migrations/0005_timestamp_invariants.sql`) and SQLAlchemy model metadata (`app/db/models.py`) enforce valid timestamp combinations for every `events` and `delivery_attempts` state:
+
+### `events` (`ck_events_timestamp_invariants`)
+
+| `status` | `processing_started_at` | `next_attempt_at` | `delivered_at` |
+| --- | --- | --- | --- |
+| `pending` | `NULL` | `NULL` | `NULL` |
+| `processing` | `NOT NULL` | `NULL` | `NULL` |
+| `retry_scheduled` | `NULL` | `NOT NULL` | `NULL` |
+| `delivered` | `NULL` | `NULL` | `NOT NULL` |
+| `failed` | `NULL` | `NULL` | `NULL` |
+
+### `delivery_attempts` (`ck_delivery_attempts_timestamp_invariants`)
+
+| `status` | `completed_at` | `next_retry_at` | Ordering |
+| --- | --- | --- | --- |
+| `processing` | `NULL` | `NULL` | — |
+| `retry_scheduled` | `NOT NULL` | `NOT NULL` | `completed_at >= started_at` and `next_retry_at >= completed_at` |
+| `delivered`, `failed`, `interrupted` | `NOT NULL` | `NULL` | `completed_at >= started_at` |
+
 ## Delivery Semantics
 
 RelayGrid provides **at-least-once** HTTP delivery:

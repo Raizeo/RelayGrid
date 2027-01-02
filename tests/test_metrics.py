@@ -1,12 +1,16 @@
 import http.client
 import socket
 import logging
+import subprocess
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.models import DeliveryAttempt, Event
 from app.receiver import main as receiver
@@ -264,7 +268,6 @@ def test_exhaustion_on_reclaim_uses_exhausted_metric_not_delivery_failed(databas
             status="processing",
             attempts=1,
             processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
-            next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=1),
         )
         db.add(stale)
         db.flush()
@@ -307,42 +310,25 @@ def test_claim_commit_failure_does_not_increment_metrics(database, monkeypatch):
 def test_worker_delivery_task_exception_increments_delivery_errors(monkeypatch):
     monkeypatch.delenv("METRICS_ENABLED", raising=False)
     monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(worker, "start_worker_health_server", lambda: None)
     monkeypatch.setattr(worker.telemetry, "instrument_client", lambda client: None)
     monkeypatch.setattr(worker, "claim_events", lambda **kwargs: [("event", "attempt")])
     before = sample_value("relaygrid_worker_delivery_errors_total")
     worker.stopping.clear()
 
     class FakeClient:
-        def __init__(self, **kwargs):
-            pass
-
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
             return False
 
-    class FailedFuture:
-        def result(self):
-            worker.stopping.set()
-            raise RuntimeError("delivery task failed")
+    def fail_delivery(*_args):
+        worker.stopping.set()
+        raise RuntimeError("delivery task failed")
 
-    class FakePool:
-        def __init__(self, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def submit(self, *args):
-            return FailedFuture()
-
-    monkeypatch.setattr(worker.httpx, "Client", FakeClient)
-    monkeypatch.setattr(worker, "ThreadPoolExecutor", FakePool)
-    monkeypatch.setattr(worker, "as_completed", lambda futures: futures)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker, "deliver_event", fail_delivery)
     try:
         worker.run_worker()
     finally:
@@ -370,5 +356,91 @@ def test_worker_metrics_server_serves_and_stops_cleanly(monkeypatch):
         assert resp.status == 200
         assert "relaygrid_delivery_attempts_total" in body
     finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ingestion_outcomes_exist_at_startup():
+    """In a process of its own, because other tests in this one already count events."""
+    script = "from app.metrics import render_metrics; print(render_metrics()[0].decode())"
+    output = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    ).stdout
+
+    for outcome in ("accepted", "duplicate", "conflict", "rejected", "error"):
+        assert f'relaygrid_events_ingested_total{{outcome="{outcome}"}} 0.0' in output
+
+
+def test_replay_metrics_count_duplicates_and_conflicts(client):
+    def counts():
+        return [
+            sample_value("relaygrid_events_replayed_total", {"outcome": outcome})
+            for outcome in ("accepted", "duplicate", "conflict", "rejected")
+        ]
+
+    first, second = (
+        client.post("/v1/events", json={"event_type": "test", "payload": {}}).json()["id"]
+        for _ in range(2)
+    )
+    before = counts()
+    for event_id, key in ((first, "k"), (first, "k"), (second, "k"), (first, "bad key")):
+        client.post(f"/v1/events/{event_id}/replay", headers={"Idempotency-Key": key})
+
+    assert [after - start for after, start in zip(counts(), before)] == [1, 1, 1, 1]
+
+
+def test_worker_health_probes_cover_heartbeat_database_and_shutdown(monkeypatch):
+    monkeypatch.setenv("METRICS_ENABLED", "false")
+    monkeypatch.setattr(worker, "WORKER_HEALTH_MAX_STALL_SECONDS", 1.0)
+    assert worker.start_worker_health_server(port=0) is None
+    worker.stopping.clear()
+
+    class FakeDatabase:
+        unavailable = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, _query):
+            if self.unavailable:
+                raise SQLAlchemyError("database unavailable")
+
+    database = FakeDatabase()
+    monkeypatch.setattr(worker, "SessionLocal", lambda: database)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    worker.mark_worker_heartbeat()
+    server = worker.start_worker_health_server(port=free_port, addr="127.0.0.1")
+    assert server is not None
+
+    def get_status(path):
+        conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=2)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        return response.status
+
+    try:
+        assert get_status("/health") == 200
+        assert get_status("/ready") == 200
+        monkeypatch.setattr(worker, "_worker_heartbeat_at", time.monotonic() - 2)
+        assert get_status("/health") == 503
+        assert get_status("/ready") == 503
+        worker.mark_worker_heartbeat()
+        database.unavailable = True
+        assert get_status("/ready") == 503
+        database.unavailable = False
+        assert get_status("/ready") == 200
+        worker.stopping.set()
+        assert get_status("/health") == 503
+        assert get_status("/ready") == 503
+    finally:
+        worker.stopping.clear()
         server.shutdown()
         server.server_close()

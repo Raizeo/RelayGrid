@@ -15,9 +15,111 @@ LOCK_SQL = "SELECT pg_advisory_lock(hashtext('relaygrid.migrations:' || current_
 UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtext('relaygrid.migrations:' || current_schema()))"
 
 
+def _dollar_tag(sql: str, pos: int) -> str | None:
+    """Return a PostgreSQL dollar-quoting tag starting at ``pos``, or None."""
+    if sql[pos] != "$":
+        return None
+    end = sql.find("$", pos + 1)
+    if end == -1:
+        return None
+    tag_body = sql[pos + 1 : end]
+    if tag_body == "" or (tag_body[0].isalpha() or tag_body[0] == "_") and all(
+        ch.isalnum() or ch == "_" for ch in tag_body
+    ):
+        return sql[pos : end + 1]
+    return None
+
+
 def split_statements(sql: str) -> list[str]:
-    """Split a SQL migration file into non-empty statements."""
-    return [statement.strip() for statement in sql.split(";") if statement.strip()]
+    """Split a SQL migration file into non-empty statements, respecting quotes and $$ blocks."""
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    length = len(sql)
+    in_single_quote = False
+    in_line_comment = False
+    in_block_comment = False
+    dollar_tag: str | None = None
+
+    while i < length:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < length else ""
+
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            buf.append(ch)
+            if ch == "*" and nxt == "/":
+                buf.append(nxt)
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if dollar_tag is not None:
+            if sql.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+
+        if in_single_quote:
+            buf.append(ch)
+            if ch == "'":
+                if nxt == "'":
+                    buf.append(nxt)
+                    i += 2
+                else:
+                    in_single_quote = False
+                    i += 1
+            else:
+                i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            buf.append("--")
+            in_line_comment = True
+            i += 2
+        elif ch == "/" and nxt == "*":
+            buf.append("/*")
+            in_block_comment = True
+            i += 2
+        elif ch == "'":
+            buf.append(ch)
+            in_single_quote = True
+            i += 1
+        elif ch == "$":
+            tag = _dollar_tag(sql, i)
+            if tag is not None:
+                buf.append(tag)
+                dollar_tag = tag
+                i += len(tag)
+            else:
+                buf.append(ch)
+                i += 1
+        elif ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf.clear()
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+
+    trailing = "".join(buf).strip()
+    if trailing:
+        statements.append(trailing)
+    return statements
 
 
 def _table_exists(connection: psycopg.Connection, table_name: str) -> bool:
@@ -42,6 +144,17 @@ def _column_exists(connection: psycopg.Connection, table_name: str, column_name:
     return bool(row and row[0])
 
 
+def _constraint_exists(connection: psycopg.Connection, table_name: str, constraint_name: str) -> bool:
+    row = connection.execute(
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM information_schema.table_constraints "
+        "  WHERE table_schema = current_schema() AND table_name = %s AND constraint_name = %s"
+        ")",
+        (table_name, constraint_name),
+    ).fetchone()
+    return bool(row and row[0])
+
+
 def _adopt_existing_schema(connection: psycopg.Connection, available: list[str]) -> set[str]:
     """Record already-present baseline migrations on pre-tracking installations."""
     adopted: set[str] = set()
@@ -57,11 +170,21 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
         if _column_exists(connection, "events", "traceparent") and "0002_trace_context.sql" in available:
             adopted.add("0002_trace_context.sql")
         if (
+            _column_exists(connection, "events", "replay_idempotency_key")
+            and _column_exists(connection, "events", "replay_source_id")
+            and "0005_replay_idempotency.sql" in available
+        ):
+            adopted.add("0005_replay_idempotency.sql")
+
+        if (
             _column_exists(connection, "events", "error_code")
             and _column_exists(connection, "delivery_attempts", "error_code")
             and "0003_delivery_error_codes.sql" in available
         ):
             adopted.add("0003_delivery_error_codes.sql")
+
+        if _column_exists(connection, "events", "payload_sha256") and "0005_payload_digest.sql" in available:
+            adopted.add("0005_payload_digest.sql")
 
     has_audit_logs = _table_exists(connection, "audit_logs") and all(
         _column_exists(connection, "audit_logs", column)
@@ -78,6 +201,13 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
     )
     if has_0001 and has_audit_logs and "0004_security_audit_log.sql" in available:
         adopted.add("0004_security_audit_log.sql")
+    if (
+        has_0001
+        and _constraint_exists(connection, "events", "ck_events_timestamp_invariants")
+        and _constraint_exists(connection, "delivery_attempts", "ck_delivery_attempts_timestamp_invariants")
+        and "0005_timestamp_invariants.sql" in available
+    ):
+        adopted.add("0005_timestamp_invariants.sql")
 
     if (
         has_0001

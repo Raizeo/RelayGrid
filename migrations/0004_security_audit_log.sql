@@ -1,10 +1,14 @@
 CREATE TABLE IF NOT EXISTS audit_logs (
     id uuid PRIMARY KEY,
     occurred_at timestamptz NOT NULL DEFAULT now(),
-    action varchar(64) NOT NULL CHECK (action IN (
-        'event.replayed', 'destination.created', 'destination.updated',
-        'destination.deleted', 'secret.rotated', 'api_key.revoked'
-    )),
+    action varchar(64) NOT NULL CHECK (
+        action = 'event.replayed'
+        OR action = 'destination.created'
+        OR action = 'destination.updated'
+        OR action = 'destination.deleted'
+        OR action = 'secret.rotated'
+        OR action = 'api_key.revoked'
+    ),
     resource_type varchar(64) NOT NULL,
     resource_id varchar(255) NOT NULL,
     actor_id varchar(255),

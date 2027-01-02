@@ -28,6 +28,14 @@ def utcnow() -> datetime:
 class Event(Base):
     __tablename__ = "events"
     __table_args__ = (
+        CheckConstraint(
+            "(status = 'pending' AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NULL) "
+            "OR (status = 'processing' AND processing_started_at IS NOT NULL AND next_attempt_at IS NULL AND delivered_at IS NULL) "
+            "OR (status = 'retry_scheduled' AND processing_started_at IS NULL AND next_attempt_at IS NOT NULL AND delivered_at IS NULL) "
+            "OR (status = 'delivered' AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NOT NULL) "
+            "OR (status = 'failed' AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NULL)",
+            name="ck_events_timestamp_invariants",
+        ),
         CheckConstraint("(schema_id IS NULL) = (schema_version IS NULL)", name="ck_events_schema_pair"),
         ForeignKeyConstraint(
             ["schema_id", "schema_version"],
@@ -50,6 +58,11 @@ class Event(Base):
     request_id = mapped_column(String(64), nullable=True, index=True)
     processing_started_at = mapped_column(DateTime(timezone=True), nullable=True)
     traceparent = mapped_column(String(55), nullable=True)
+    # Only set on replays that were requested with an Idempotency-Key.
+    replay_idempotency_key = mapped_column(String(255), nullable=True, unique=True)
+    replay_source_id = mapped_column(Uuid(as_uuid=True), nullable=True)
+
+    payload_sha256 = mapped_column(String(64), nullable=True)
     schema_id = mapped_column(String(255), nullable=True)
     schema_version = mapped_column(Integer, nullable=True)
 
@@ -85,7 +98,17 @@ class EventSchemaActivation(Base):
 
 class DeliveryAttempt(Base):
     __tablename__ = "delivery_attempts"
-    __table_args__ = (UniqueConstraint("event_id", "attempt_number"),)
+    __table_args__ = (
+        UniqueConstraint("event_id", "attempt_number"),
+        CheckConstraint(
+            "(status = 'processing' AND completed_at IS NULL AND next_retry_at IS NULL) "
+            "OR (status = 'retry_scheduled' AND completed_at IS NOT NULL AND completed_at >= started_at "
+            "AND next_retry_at IS NOT NULL AND next_retry_at >= completed_at) "
+            "OR ((status = 'delivered' OR status = 'failed' OR status = 'interrupted') AND completed_at IS NOT NULL "
+            "AND completed_at >= started_at AND next_retry_at IS NULL)",
+            name="ck_delivery_attempts_timestamp_invariants",
+        ),
+    )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_id = mapped_column(Uuid(as_uuid=True), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
