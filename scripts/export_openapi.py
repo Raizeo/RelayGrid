@@ -41,7 +41,10 @@ if __name__ == "__main__":
     # The API reads settings at import time. Isolate this CLI process from local
     # configuration, including .env, before loading it.
     sys.path.insert(0, str(ROOT))
-    os.environ.clear()
+    # Windows needs SystemRoot to initialize Winsock when asyncio is imported.
+    for key in tuple(os.environ):
+        if key.upper() != "SYSTEMROOT":
+            del os.environ[key]
     os.environ.update(
         DATABASE_URL="sqlite://",
         PYTHON_DOTENV_DISABLED="1",

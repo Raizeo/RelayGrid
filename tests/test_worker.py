@@ -251,6 +251,7 @@ def test_retrying_and_failed_ordered_predecessors_block_successors(database, mon
         predecessor = db.get(Event, first)
         assert predecessor.status == "retry_scheduled"
         predecessor.status = "failed"
+        predecessor.next_attempt_at = None
         db.commit()
     assert worker.claim_events() == []
     with database() as db:

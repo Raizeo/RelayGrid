@@ -244,7 +244,7 @@ def test_failed_migration_rolls_back_and_is_not_recorded(postgres, migrate, tmp_
     assert "should_roll_back" not in inspect(engine).get_table_names()
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-assert versions == migration_versions()
+        assert versions == migration_versions()
 
 
 def test_concurrent_migration_runners_serialize_cleanly(postgres_url, migrate, tmp_path):
@@ -695,7 +695,7 @@ def _prepare_pre_0005_schema(postgres_url, migrate, tmp_path):
     pre_dir = tmp_path / "pre_0005"
     pre_dir.mkdir()
     for path in sorted(migrations_dir.glob("*.sql")):
-        if not path.name.startswith("0005_"):
+        if not path.name.startswith(("0005_", "0010_")):
             (pre_dir / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     migrate(migration_dir=pre_dir)
     return migrations_dir
@@ -724,7 +724,10 @@ def test_migration_0005_succeeds_with_consistent_existing_records(postgres_url, 
                 {"id": uuid4(), "eid": event_id, "started": now, "completed": now + timedelta(seconds=1)},
             )
 
-        assert migrate(migration_dir=migrations_dir) == ["0005_timestamp_invariants.sql"]
+        assert migrate(migration_dir=migrations_dir) == [
+            "0005_payload_digest.sql", "0005_replay_idempotency.sql",
+            "0005_timestamp_invariants.sql", "0010_destination_revisions.sql",
+        ]
         with engine.connect() as conn:
             constraints = {
                 row[0]

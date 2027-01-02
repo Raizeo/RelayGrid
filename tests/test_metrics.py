@@ -323,7 +323,7 @@ def test_worker_delivery_task_exception_increments_delivery_errors(monkeypatch):
         def __exit__(self, *args):
             return False
 
-    def fail_delivery(*_args):
+    def fail_delivery(*_args, **_kwargs):
         worker.stopping.set()
         raise RuntimeError("delivery task failed")
 

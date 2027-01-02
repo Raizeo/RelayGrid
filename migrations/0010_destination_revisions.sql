@@ -59,3 +59,12 @@ $$;
 DROP TRIGGER IF EXISTS destination_revisions_immutable ON destination_revisions;
 CREATE TRIGGER destination_revisions_immutable BEFORE UPDATE OR DELETE ON destination_revisions
 FOR EACH ROW EXECUTE FUNCTION reject_destination_revision_mutation();
+
+ALTER TABLE events DROP CONSTRAINT IF EXISTS ck_events_timestamp_invariants;
+ALTER TABLE events ADD CONSTRAINT ck_events_timestamp_invariants CHECK (
+    (status IN ('pending', 'routed') AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NULL)
+    OR (status = 'processing' AND processing_started_at IS NOT NULL AND next_attempt_at IS NULL AND delivered_at IS NULL)
+    OR (status = 'retry_scheduled' AND processing_started_at IS NULL AND next_attempt_at IS NOT NULL AND delivered_at IS NULL)
+    OR (status = 'delivered' AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NOT NULL)
+    OR (status = 'failed' AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NULL)
+);

@@ -464,7 +464,7 @@ def test_retry_with_a_different_value_is_a_conflict(client, first, retry):
     conflict = post_raw(client, "numbers", retry)
 
     assert conflict.status_code == 409
-    assert conflict.json() == {"detail": "Idempotency key already used with a different event payload"}
+    assert conflict.json()["error"]["message"] == "Idempotency key already used with a different event payload"
 
 
 def logged(caplog, message):
@@ -527,7 +527,7 @@ def test_replay_key_of_another_event_is_a_conflict(client, caplog):
         conflict = replay(client, second_id, "secret-key")
 
     assert conflict.status_code == 409
-    assert conflict.json() == {"detail": "Idempotency key already used to replay a different event"}
+    assert conflict.json()["error"]["message"] == "Idempotency key already used to replay a different event"
     assert client.get("/v1/events").json()["total"] == 3
     (record,) = logged(caplog, "event_idempotency_conflict")
     assert record.fields["event_id"] == replayed.json()["id"]
@@ -552,7 +552,7 @@ def test_replay_rejects_a_malformed_key(client, key):
     response = replay(client, event_id, key)
 
     assert response.status_code == 422
-    assert response.json() == {"detail": "Invalid Idempotency-Key"}
+    assert response.json()["error"]["message"] == "Invalid Idempotency-Key"
     assert client.get("/v1/events").json()["total"] == 1
 
 

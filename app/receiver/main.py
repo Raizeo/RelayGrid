@@ -387,13 +387,9 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 
 def request_id_for(request: Request) -> str:
-def request_id_for(request: Request) -> str:
     return resolve_request_id(request)
 
 
-def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
-    return (
-        existing.event_type == event_data.event_type
 def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     return (
         existing.event_type == event_data.event_type
@@ -403,7 +399,6 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
         and existing.destination_ids == (sorted(str(i) for i in event_data.destination_ids) if event_data.destination_ids is not None else None)
         # A retry that names no version keeps the one the event was accepted with.
         and event_data.schema_version in (None, existing.schema_version)
-    )
     )
 
 
@@ -562,7 +557,7 @@ def create_event(
         response.status_code = 200
         record_ingestion("duplicate")
         logger.info("event_duplicate", extra={"fields": fields})
-        return schema(existing)
+        return event_response(existing)
 
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id

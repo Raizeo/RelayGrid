@@ -31,7 +31,7 @@ class Event(Base):
     __tablename__ = "events"
     __table_args__ = (
         CheckConstraint(
-            "(status = 'pending' AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NULL) "
+            "(status IN ('pending', 'routed') AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NULL) "
             "OR (status = 'processing' AND processing_started_at IS NOT NULL AND next_attempt_at IS NULL AND delivered_at IS NULL) "
             "OR (status = 'retry_scheduled' AND processing_started_at IS NULL AND next_attempt_at IS NOT NULL AND delivered_at IS NULL) "
             "OR (status = 'delivered' AND processing_started_at IS NULL AND next_attempt_at IS NULL AND delivered_at IS NOT NULL) "

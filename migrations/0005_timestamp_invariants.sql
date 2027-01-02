@@ -102,7 +102,7 @@ $$;
 ALTER TABLE events
     ADD CONSTRAINT ck_events_timestamp_invariants CHECK (
         (
-            status = 'pending'
+            status IN ('pending', 'routed')
             AND processing_started_at IS NULL
             AND next_attempt_at IS NULL
             AND delivered_at IS NULL

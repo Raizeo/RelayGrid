@@ -597,6 +597,7 @@ def send_and_record(
             outcome = "failed"
             attempt.status = "failed"
             event.status = "failed"
+            event.next_attempt_at = None
             event.error_code = (
                 DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
                 if retryable and event.attempts >= max_attempts
