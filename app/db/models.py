@@ -71,10 +71,19 @@ class EventSchemaVersion(Base):
     """Immutable. PostgreSQL rules ignore updates and deletes."""
 
     __tablename__ = "event_schema_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "compatibility_mode IN ('BACKWARD', 'FORWARD', 'FULL', 'NONE')",
+            name="ck_event_schema_versions_compatibility_mode",
+        ),
+    )
 
     schema_id = mapped_column(String(255), primary_key=True)
     version = mapped_column(Integer, primary_key=True, autoincrement=False)
     document = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=False)
+    compatibility_mode = mapped_column(
+        String(16), nullable=False, default="BACKWARD"
+    )
     created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -128,7 +137,8 @@ class AuditLog(Base):
     __table_args__ = (
         CheckConstraint(
             "action IN ('event.replayed', 'destination.created', 'destination.updated', "
-            "'destination.deleted', 'secret.rotated', 'api_key.revoked')",
+            "'destination.deleted', 'secret.rotated', 'api_key.revoked', "
+            "'schema.version_created', 'schema.version_activated')",
             name="ck_audit_logs_action",
         ),
         Index("ix_audit_logs_occurred_at_id", text("occurred_at DESC"), "id"),

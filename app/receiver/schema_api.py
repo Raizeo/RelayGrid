@@ -1,16 +1,18 @@
 """Schema registry endpoints, and the lookup that ingestion uses."""
 
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
-from app.db.models import EventSchemaActivation, EventSchemaVersion
+from app.db.models import AuditLog, EventSchemaActivation, EventSchemaVersion
 from app.receiver.errors import ErrorEnvelope
 from app.schemas import breaking_changes, check_document, payload_errors
 
@@ -18,6 +20,7 @@ logger = logging.getLogger("relaygrid.api")
 
 SCHEMA_ID_PATTERN = r"^[A-Za-z0-9._:-]{1,255}$"
 MAX_VERSION = 2**31 - 1
+CompatibilityMode = Literal["BACKWARD", "FORWARD", "FULL", "NONE"]
 
 
 class SchemaCreate(BaseModel):
@@ -25,6 +28,7 @@ class SchemaCreate(BaseModel):
 
     schema_id: str = Field(pattern=SCHEMA_ID_PATTERN)
     document: dict[str, Any]
+    compatibility_mode: CompatibilityMode = "BACKWARD"
 
     @field_validator("document")
     @classmethod
@@ -37,8 +41,22 @@ class SchemaResponse(BaseModel):
     schema_id: str
     version: int
     document: dict[str, Any]
+    compatibility_mode: CompatibilityMode
     status: Literal["draft", "active", "superseded"]
     created_at: datetime
+
+
+class SchemaValidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    payload: dict[str, Any]
+    version: int | None = Field(default=None, ge=1, le=MAX_VERSION)
+
+
+class SchemaValidateResponse(BaseModel):
+    schema_id: str
+    version: int
+    valid: bool
 
 
 class SchemaPage(BaseModel):
@@ -82,6 +100,7 @@ def _responses(db: Session, records: list[EventSchemaVersion]) -> list[SchemaRes
             schema_id=record.schema_id,
             version=record.version,
             document=record.document,
+            compatibility_mode=record.compatibility_mode,
             status=(
                 "active"
                 if active.get(record.schema_id) == record.version
@@ -103,7 +122,12 @@ def _reject(error_type: str, field: str, message: str) -> None:
 
 
 def validate_against_schema(
-    db: Session, schema_id: str, version: int | None, payload: dict[str, Any]
+    db: Session,
+    schema_id: str,
+    version: int | None,
+    payload: dict[str, Any],
+    *,
+    allow_drafts: bool = False,
 ) -> int:
     """Validate the payload and return the exact version that was used."""
     if version is None:
@@ -121,7 +145,7 @@ def validate_against_schema(
     record = db.get(EventSchemaVersion, (schema_id, version))
     if record is None:
         _reject("schema_version_not_found", "schema_version", "Unknown schema version")
-    if db.get(EventSchemaActivation, (schema_id, version)) is None:
+    if not allow_drafts and db.get(EventSchemaActivation, (schema_id, version)) is None:
         _reject(
             "schema_version_inactive",
             "schema_version",
@@ -132,7 +156,10 @@ def validate_against_schema(
     return version
 
 
-def create_schema_router(auth_dependency) -> APIRouter:
+def create_schema_router(
+    auth_dependency,
+    audit_log_factory: Callable[[str, str, int], AuditLog],
+) -> APIRouter:
     router = APIRouter(
         prefix="/v1/schemas",
         dependencies=[Depends(auth_dependency)],
@@ -153,21 +180,56 @@ def create_schema_router(auth_dependency) -> APIRouter:
             .order_by(EventSchemaVersion.version.desc())
             .limit(1)
         )
-        if latest and (problems := breaking_changes(latest.document, body.document)):
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"Not backward compatible with version {latest.version}: "
-                    + "; ".join(problems[:10])
-                ),
-            )
+        current = _latest_activation(db, body.schema_id)
+        if current is not None:
+            active = db.get(EventSchemaVersion, (body.schema_id, current.version))
+            if active is None:
+                raise HTTPException(
+                    status_code=500, detail="Active schema version unavailable"
+                )
+            problems = []
+            if body.compatibility_mode in ("BACKWARD", "FULL"):
+                problems.extend(breaking_changes(active.document, body.document))
+            if body.compatibility_mode in ("FORWARD", "FULL"):
+                problems.extend(breaking_changes(body.document, active.document))
+            if problems:
+                problems = list(dict.fromkeys(problems))
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Not {body.compatibility_mode.lower()} compatible with "
+                        f"active version {active.version}: "
+                        + "; ".join(problems[:10])
+                    ),
+                )
         record = EventSchemaVersion(
             schema_id=body.schema_id,
             version=latest.version + 1 if latest else 1,
             document=body.document,
+            compatibility_mode=body.compatibility_mode,
         )
         db.add(record)
-        db.commit()
+        db.add(
+            audit_log_factory(
+                "schema.version_created", record.schema_id, record.version
+            )
+        )
+        try:
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception(
+                "schema_version_persist_failed",
+                extra={
+                    "fields": {
+                        "schema_id": record.schema_id,
+                        "version": record.version,
+                    }
+                },
+            )
+            raise HTTPException(
+                status_code=500, detail="Failed to persist schema version"
+            ) from None
         logger.info(
             "schema_version_created",
             extra={"fields": {"schema_id": record.schema_id, "version": record.version}},
@@ -199,6 +261,21 @@ def create_schema_router(auth_dependency) -> APIRouter:
         )
 
     @router.post(
+        "/{schema_id}/validate",
+        response_model=SchemaValidateResponse,
+        responses={422: {"model": ErrorEnvelope}},
+    )
+    def validate_schema_payload(
+        schema_id: Annotated[str, Path(pattern=SCHEMA_ID_PATTERN)],
+        body: SchemaValidateRequest,
+        db: Session = Depends(get_db),
+    ):
+        version = validate_against_schema(
+            db, schema_id, body.version, body.payload, allow_drafts=True
+        )
+        return SchemaValidateResponse(schema_id=schema_id, version=version, valid=True)
+
+    @router.post(
         "/{schema_id}/versions/{version}/activate",
         response_model=SchemaResponse,
         responses={404: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
@@ -219,7 +296,22 @@ def create_schema_router(auth_dependency) -> APIRouter:
                 activation = EventSchemaActivation(schema_id=schema_id, version=version)
                 db.add(activation)
             activation.sequence = current.sequence + 1 if current else 1
-            db.commit()
+            db.add(
+                audit_log_factory(
+                    "schema.version_activated", schema_id, version
+                )
+            )
+            try:
+                db.commit()
+            except SQLAlchemyError:
+                db.rollback()
+                logger.exception(
+                    "schema_version_activation_failed",
+                    extra={"fields": {"schema_id": schema_id, "version": version}},
+                )
+                raise HTTPException(
+                    status_code=500, detail="Failed to activate schema version"
+                ) from None
             logger.info(
                 "schema_version_activated",
                 extra={"fields": {"schema_id": schema_id, "version": version}},

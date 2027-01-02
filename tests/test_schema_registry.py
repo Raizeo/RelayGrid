@@ -1,7 +1,8 @@
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event as sqlalchemy_event, func, select
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.db.models import Event
+from app.db.models import AuditLog, Event, EventSchemaActivation, EventSchemaVersion
 from app.schemas import (
     MAX_SCHEMA_BYTES,
     MAX_SCHEMA_DEPTH,
@@ -24,6 +25,14 @@ def changed(**values):
 
 def with_property(name, schema):
     return changed(properties={**ORDER["properties"], name: schema})
+
+
+def object_with_value(schema):
+    return {
+        "type": "object",
+        "properties": {"value": schema},
+        "additionalProperties": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -128,12 +137,22 @@ def test_payload_errors_name_the_place_but_not_the_value():
     assert len(payload_errors({"items": {"type": "string"}}, [1] * 100)) == 20
 
 
-def register(client, document=ORDER, schema_id="order"):
-    return client.post("/v1/schemas", json={"schema_id": schema_id, "document": document})
+def register(client, document=ORDER, schema_id="order", compatibility_mode=None):
+    body = {"schema_id": schema_id, "document": document}
+    if compatibility_mode is not None:
+        body["compatibility_mode"] = compatibility_mode
+    return client.post("/v1/schemas", json=body)
 
 
 def activate(client, version, schema_id="order"):
     return client.post(f"/v1/schemas/{schema_id}/versions/{version}/activate")
+
+
+def validate_schema(client, payload, version=None, schema_id="order"):
+    return client.post(
+        f"/v1/schemas/{schema_id}/validate",
+        json={"payload": payload, "version": version},
+    )
 
 
 def send(client, payload=None, headers=None, **fields):
@@ -155,6 +174,7 @@ def test_create_list_and_activate(client):
     first = register(client)
     assert first.status_code == 201
     assert (first.json()["version"], first.json()["status"]) == (1, "draft")
+    assert first.json()["compatibility_mode"] == "BACKWARD"
     assert register(client, changed(required=[])).json()["version"] == 2
     assert register(client, schema_id="other").json()["version"] == 1
 
@@ -167,14 +187,233 @@ def test_create_list_and_activate(client):
     assert activate(client, 9).status_code == 404
 
 
-def test_an_incompatible_version_is_not_stored(client):
+def test_schema_mutations_write_allowlisted_audit_records(client, database):
+    assert register(client).status_code == 201
+    assert activate(client, 1).status_code == 200
+
+    with database() as db:
+        records = db.scalars(select(AuditLog).order_by(AuditLog.action)).all()
+
+    assert [(record.action, record.audit_metadata) for record in records] == [
+        (
+            "schema.version_activated",
+            {"schema_id": "order", "version": "1"},
+        ),
+        (
+            "schema.version_created",
+            {"schema_id": "order", "version": "1"},
+        ),
+    ]
+
+
+def test_schema_creation_and_activation_audits_are_atomic(client, database):
+    engine = database.kw["bind"]
+
+    def fail_audit_insert(_conn, _cursor, statement, _params, _context, _many):
+        if statement.lstrip().upper().startswith("INSERT INTO AUDIT_LOGS"):
+            raise SQLAlchemyError("injected audit insert failure")
+
+    sqlalchemy_event.listen(engine, "before_cursor_execute", fail_audit_insert)
+    try:
+        response = register(client)
+    finally:
+        sqlalchemy_event.remove(engine, "before_cursor_execute", fail_audit_insert)
+
+    assert response.status_code == 500
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(EventSchemaVersion)) == 0
+        assert db.scalar(select(func.count()).select_from(AuditLog)) == 0
+
+    assert register(client).status_code == 201
+    sqlalchemy_event.listen(engine, "before_cursor_execute", fail_audit_insert)
+    try:
+        response = activate(client, 1)
+    finally:
+        sqlalchemy_event.remove(engine, "before_cursor_execute", fail_audit_insert)
+
+    assert response.status_code == 500
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(EventSchemaActivation)) == 0
+        assert db.scalar(select(func.count()).select_from(AuditLog)) == 1
+
+
+def test_dry_run_validates_active_and_draft_without_writes(client, database):
     register(client)
+    activate(client, 1)
+    register(client, with_property("note", {"type": "string"}))
+
+    with database() as db:
+        audit_count = db.scalar(select(func.count()).select_from(AuditLog))
+
+    active = validate_schema(client, {"id": "active"}, version=1)
+    draft = validate_schema(client, {"id": "draft", "note": "n"}, version=2)
+    default_active = validate_schema(client, {"id": "active"}, version=None)
+
+    assert (active.status_code, active.json()) == (
+        200,
+        {"schema_id": "order", "version": 1, "valid": True},
+    )
+    assert (draft.status_code, draft.json()) == (
+        200,
+        {"schema_id": "order", "version": 2, "valid": True},
+    )
+    assert default_active.json()["version"] == 1
+    assert stored_events(database) == []
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(AuditLog)) == audit_count
+
+
+def test_dry_run_errors_are_sanitized_and_do_not_write_events(client, database):
+    register(client)
+
+    response = validate_schema(
+        client,
+        {"id": 987654321, "card-4111": "private-payload-value"},
+        version=1,
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["details"] == [
+        {
+            "loc": ["body", "payload", "id"],
+            "msg": "Payload violates the schema's 'type' rule",
+            "type": "schema.type",
+        },
+        {
+            "loc": ["body", "payload"],
+            "msg": "Payload violates the schema's 'additionalProperties' rule",
+            "type": "schema.additionalProperties",
+        },
+    ]
+    assert not any(
+        secret in response.text
+        for secret in ("987654321", "4111", "private-payload-value")
+    )
+    assert stored_events(database) == []
+
+
+@pytest.mark.parametrize(
+    "change,old,new,backward_compatible",
+    [
+        pytest.param("add-property", ORDER, with_property("note", {"type": "string"}), True),
+        pytest.param(
+            "remove-property",
+            with_property("note", {"type": "string"}),
+            ORDER,
+            False,
+        ),
+        pytest.param(
+            "widen-type",
+            object_with_value({"type": "integer"}),
+            object_with_value({"type": "number"}),
+            True,
+        ),
+        pytest.param(
+            "narrow-type",
+            object_with_value({"type": "number"}),
+            object_with_value({"type": "integer"}),
+            False,
+        ),
+        pytest.param(
+            "widen-minimum",
+            object_with_value({"type": "integer", "minimum": 1}),
+            object_with_value({"type": "integer", "minimum": 0}),
+            True,
+        ),
+        pytest.param(
+            "tighten-minimum",
+            object_with_value({"type": "integer", "minimum": 0}),
+            object_with_value({"type": "integer", "minimum": 1}),
+            False,
+        ),
+        pytest.param(
+            "widen-maximum",
+            object_with_value({"type": "integer", "maximum": 5}),
+            object_with_value({"type": "integer", "maximum": 10}),
+            True,
+        ),
+        pytest.param(
+            "tighten-maximum",
+            object_with_value({"type": "integer", "maximum": 10}),
+            object_with_value({"type": "integer", "maximum": 5}),
+            False,
+        ),
+    ],
+)
+@pytest.mark.parametrize("mode", ["BACKWARD", "FORWARD", "FULL", "NONE"])
+def test_compatibility_directions_cover_schema_changes(
+    client, change, old, new, backward_compatible, mode
+):
+    schema_id = f"compat-{change}-{mode.lower()}"
+    register(client, old, schema_id=schema_id)
+    activate(client, 1, schema_id=schema_id)
+
+    response = register(
+        client, new, schema_id=schema_id, compatibility_mode=mode
+    )
+    expected_compatible = mode == "NONE" or (
+        mode == "BACKWARD" and backward_compatible
+    ) or (mode == "FORWARD" and not backward_compatible)
+
+    assert response.status_code == (201 if expected_compatible else 409)
+
+
+def test_an_incompatible_version_is_not_stored(client, database):
+    register(client)
+    activate(client, 1)
 
     response = register(client, changed(required=["id", "total"]))
 
     assert response.status_code == 409
     assert "$.total: newly required" in response.json()["error"]["message"]
-    assert statuses(client) == [(1, "draft")]
+    assert statuses(client) == [(1, "active")]
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(EventSchemaVersion)) == 1
+        assert db.scalar(select(func.count()).select_from(AuditLog)) == 2
+
+
+def test_compatibility_is_checked_against_the_active_version(client):
+    register(client, {"type": "integer"})
+    activate(client, 1)
+    assert (
+        register(client, {"type": "number"}, compatibility_mode="NONE").status_code
+        == 201
+    )
+
+    response = register(client, {"type": "integer"})
+
+    assert response.status_code == 201
+    assert response.json()["version"] == 3
+
+
+@pytest.mark.parametrize(
+    "mode,status",
+    [
+        ("BACKWARD", 201),
+        ("FORWARD", 409),
+        ("FULL", 409),
+        ("NONE", 201),
+    ],
+)
+def test_compatibility_modes(client, mode, status):
+    schema_id = f"order-{mode.lower()}"
+    register(client, {"type": "integer"}, schema_id=schema_id)
+    activate(client, 1, schema_id=schema_id)
+
+    response = register(
+        client,
+        {"type": "number"},
+        schema_id=schema_id,
+        compatibility_mode=mode,
+    )
+
+    assert response.status_code == status
+    if status == 201:
+        assert response.json()["compatibility_mode"] == mode
+
+
+def test_invalid_compatibility_mode_is_rejected(client):
+    assert register(client, compatibility_mode="UNSAFE").status_code == 422
 
 
 def test_unsupported_document_is_a_422_that_does_not_echo_it(client):

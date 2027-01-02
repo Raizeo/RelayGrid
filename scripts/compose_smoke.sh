@@ -56,6 +56,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'status=$?; printf "FAIL: command failed at line %s: %s (exit %s)\n" "$LINENO" "$BASH_COMMAND" "$status" >&2; exit "$status"' ERR
 
 # Repeat a command until it succeeds or TIMEOUT seconds pass.
 wait_for() {
@@ -92,11 +93,13 @@ start_stack() {
   # check calls /ready, which reads the migrated tables.
   compose up --detach --wait --wait-timeout "$TIMEOUT" --quiet-pull
   curl --silent --fail --max-time 5 "$(api_url)/ready" >/dev/null || fail "API /ready is not 200"
+  step "Checking applied migrations"
   local applied
   applied="$(applied_migrations)"
   [[ "$applied" == "$expected_migrations" ]] ||
     fail "expected ${expected_migrations} applied migrations, found ${applied}"
   echo "migrations applied: ${applied}/${expected_migrations}; API ready"
+  step "Waiting for worker metrics"
   wait_for "the worker to run" compose exec -T worker \
     python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/metrics', timeout=2)"
   echo "worker running"

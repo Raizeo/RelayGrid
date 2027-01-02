@@ -136,6 +136,36 @@ def test_audit_log_indexes_and_immutability(postgres):
             db.commit()
 
 
+def test_schema_compatibility_and_audit_metadata_constraints(postgres):
+    with pytest.raises(IntegrityError):
+        with postgres() as db:
+            db.add(
+                EventSchemaVersion(
+                    schema_id="order",
+                    version=1,
+                    document={"type": "object"},
+                    compatibility_mode="UNSAFE",
+                )
+            )
+            db.commit()
+
+    with pytest.raises(IntegrityError):
+        with postgres() as db:
+            db.add(
+                AuditLog(
+                    action="schema.version_created",
+                    resource_type="schema",
+                    resource_id="order",
+                    audit_metadata={
+                        "schema_id": "order",
+                        "version": "1",
+                        "payload": "must-not-be-stored",
+                    },
+                )
+            )
+            db.commit()
+
+
 def test_migration_can_run_again(postgres, migrate):
     engine = postgres.kw["bind"]
     before = {table: columns(engine, table) for table in inspect(engine).get_table_names()}
@@ -153,6 +183,43 @@ def test_migration_can_run_again(postgres, migrate):
 
         
         assert versions == migration_versions()
+
+
+def test_schema_compatibility_audit_migration_is_schema_idempotent(postgres, migrate):
+    engine = postgres.kw["bind"]
+
+    def schema_state(connection):
+        columns_state = connection.execute(
+            text(
+                "SELECT table_name, column_name, data_type, character_maximum_length, "
+                "column_default, is_nullable "
+                "FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                "AND table_name IN ('event_schema_versions', 'audit_logs') "
+                "ORDER BY table_name, ordinal_position"
+            )
+        ).all()
+        constraints_state = connection.execute(
+            text(
+                "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid), convalidated "
+                "FROM pg_constraint "
+                "WHERE conrelid IN ('event_schema_versions'::regclass, 'audit_logs'::regclass) "
+                "ORDER BY conrelid::regclass::text, conname"
+            )
+        ).all()
+        return columns_state, constraints_state
+
+    with engine.connect() as connection:
+        before = schema_state(connection)
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM schema_migrations WHERE version = '0008_schema_compatibility_audit.sql'")
+        )
+
+    assert migrate() == ["0008_schema_compatibility_audit.sql"]
+    with engine.connect() as connection:
+        assert schema_state(connection) == before
 
 
 def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
@@ -224,7 +291,7 @@ def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres
             {"id": uuid4()},
         )
 
-    assert migrate() == []
+    assert migrate() == ["0008_schema_compatibility_audit.sql"]
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
         assert versions == migration_versions()
@@ -752,7 +819,9 @@ def test_concurrent_schema_versions_and_activations(postgres):
 
     routes = {
         route.name: route.endpoint
-        for route in schema_api.create_schema_router(receiver.require_api_key).routes
+        for route in schema_api.create_schema_router(
+            receiver.require_api_key, receiver.make_schema_audit_log
+        ).routes
     }
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert sorted(pool.map(create, range(16))) == list(range(1, 17))
@@ -803,7 +872,10 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == [
+        "0007_event_schema_registry.sql",
+        "0008_schema_compatibility_audit.sql",
+    ]
 
     with engine.connect() as connection:
         row = connection.execute(

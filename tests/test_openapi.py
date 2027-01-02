@@ -33,6 +33,7 @@ def test_committed_openapi_is_current():
         "/v1/events/{event_id}": {"get"},
         "/v1/events/{event_id}/attempts": {"get"},
         "/v1/events/{event_id}/replay": {"post"},
+        "/v1/schemas/{schema_id}/validate": {"post"},
         "/v1/attempts": {"get"},
         "/v1/analytics/summary": {"get"},
         "/v1/system/info": {"get"},

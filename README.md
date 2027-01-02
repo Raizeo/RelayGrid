@@ -290,13 +290,21 @@ Events sent without `schema_id` are not validated.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `POST` | `/v1/schemas` | Add the next version of a schema: `{"schema_id": "...", "document": {...}}` |
+| `POST` | `/v1/schemas` | Add the next version of a schema; optional `compatibility_mode` is `BACKWARD`, `FORWARD`, `FULL` or `NONE` (default `BACKWARD`) |
 | `GET` | `/v1/schemas?schema_id=...&limit=50&offset=0` | List versions with their status |
+| `POST` | `/v1/schemas/{schema_id}/validate` | Dry-run a payload against a registered version |
 | `POST` | `/v1/schemas/{schema_id}/versions/{version}/activate` | Make a version the active one |
 
 These endpoints use the same `X-API-Key` check as the other `/v1` endpoints, so
 the key that sends events can also manage schemas. A `schema_id` is 1-255
 characters from `A-Z a-z 0-9 . _ : -`.
+
+The validate endpoint accepts `{"payload": {...}, "version": 1}`. Set `version`
+to `null` to validate against the currently active version; an explicit version
+can be a draft or an activated version. A valid payload returns `200` with the
+schema ID and version used. Invalid payloads return sanitized `422` details
+that identify paths and rules without echoing payload values. Validation is a
+dry run and does not create an event or audit record.
 
 A new version is a `draft`. Activating it makes it `active` and the previous one
 `superseded`. Send `schema_id` with `POST /v1/events` to use the active version,
@@ -332,25 +340,31 @@ objects and arrays.
 
 #### Compatibility and versions
 
-Versions are immutable. A new version must accept every payload that the latest
-version accepted, whether or not that one was activated. Otherwise
-`POST /v1/schemas` returns `409` and lists the breaking changes. Examples of
-breaking changes: a newly required property, a narrower `type` or `enum`, a
-tighter limit, or setting `additionalProperties` to `false`. To make such a
-change, register a new `schema_id`.
+Versions are immutable. Compatibility is checked against the currently active
+version, not a newer draft. `BACKWARD` requires the candidate to accept every
+payload accepted by the active version. `FORWARD` checks the reverse direction,
+`FULL` checks both directions, and `NONE` skips the check. If no version is
+active, no compatibility comparison is made. A failed check returns `409` and
+lists the breaking changes. Examples include a newly required property, a
+narrower `type` or `enum`, a tighter limit, or setting `additionalProperties`
+to `false`.
 
 An object without `additionalProperties: false` already accepts any value under
-any other name, so describing a new property there narrows it and is refused.
-Close the object in version 1 if you plan to add optional properties.
+any other name, so describing a new property there narrows it and is breaking
+under `BACKWARD` or `FULL`. Close the object in version 1 if you plan to add
+optional properties.
 
 The check compares keywords and can refuse a change that is in fact safe.
 Activating an older version again is allowed, although it can reject payloads
 that a newer version accepted.
 
 Migration `0007_event_schema_registry.sql` adds the registry tables and two
-nullable columns on `events`. Existing events keep both empty. Run
+nullable columns on `events`; migration `0008_schema_compatibility_audit.sql`
+adds compatibility modes and schema audit actions. Existing events keep both
+schema columns empty. Run
 `python -m app.db.migrate` before starting the new version. Adding the
-constraints locks `events` while PostgreSQL checks the existing rows.
+constraints in `0007_event_schema_registry.sql` locks `events` while PostgreSQL
+checks the existing rows.
 
 ### Event inspection and replay
 
@@ -364,11 +378,12 @@ constraints locks `events` while PostgreSQL checks the existing rows.
 | `GET` | `/v1/audit-logs` | Read security audit entries with bounded pagination and filters |
 
 The audit log records event replay operations in the same transaction as the
-new event. Its read-only endpoint accepts `limit` (1–200), `offset`, `action`,
+new event, and schema version creation and activation in their respective
+transactions. Its read-only endpoint accepts `limit` (1–200), `offset`, `action`,
 `resource_id`, `occurred_after`, and `occurred_before`. Audit metadata is
-allowlisted and contains event identifiers only; event payloads, credentials,
-secrets, and destination URLs are not copied into the audit record. PostgreSQL
-blocks audit row updates and deletes.
+allowlisted and contains event identifiers or schema identifiers and versions;
+event payloads, credentials, secrets, and destination URLs are not copied into
+the audit record. PostgreSQL blocks audit row updates and deletes.
 
 `POST /v1/events` and `POST /v1/events/{event_id}/replay` accept the optional
 `Idempotency-Key` header. Repeating a key returns the event that it created

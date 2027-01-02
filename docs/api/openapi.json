@@ -328,7 +328,9 @@
           "destination.updated",
           "destination.deleted",
           "secret.rotated",
-          "api_key.revoked"
+          "api_key.revoked",
+          "schema.version_created",
+          "schema.version_activated"
         ],
         "title": "AuditAction",
         "type": "string"
@@ -1069,6 +1071,17 @@
       "SchemaCreate": {
         "additionalProperties": false,
         "properties": {
+          "compatibility_mode": {
+            "default": "BACKWARD",
+            "enum": [
+              "BACKWARD",
+              "FORWARD",
+              "FULL",
+              "NONE"
+            ],
+            "title": "Compatibility Mode",
+            "type": "string"
+          },
           "document": {
             "additionalProperties": true,
             "title": "Document",
@@ -1120,6 +1133,16 @@
       },
       "SchemaResponse": {
         "properties": {
+          "compatibility_mode": {
+            "enum": [
+              "BACKWARD",
+              "FORWARD",
+              "FULL",
+              "NONE"
+            ],
+            "title": "Compatibility Mode",
+            "type": "string"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -1152,10 +1175,62 @@
           "schema_id",
           "version",
           "document",
+          "compatibility_mode",
           "status",
           "created_at"
         ],
         "title": "SchemaResponse",
+        "type": "object"
+      },
+      "SchemaValidateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "payload": {
+            "additionalProperties": true,
+            "title": "Payload",
+            "type": "object"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "payload"
+        ],
+        "title": "SchemaValidateRequest",
+        "type": "object"
+      },
+      "SchemaValidateResponse": {
+        "properties": {
+          "schema_id": {
+            "title": "Schema Id",
+            "type": "string"
+          },
+          "valid": {
+            "title": "Valid",
+            "type": "boolean"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_id",
+          "version",
+          "valid"
+        ],
+        "title": "SchemaValidateResponse",
         "type": "object"
       },
       "SystemInfo": {
@@ -1284,6 +1359,24 @@
     "/metrics": {
       "get": {
         "operationId": "metrics_endpoint_metrics_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -1292,6 +1385,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation Error"
           },
           "500": {
             "content": {
@@ -2010,7 +2113,7 @@
                 }
               }
             },
-            "description": "Request Entity Too Large"
+            "description": "Content Too Large"
           },
           "422": {
             "content": {
@@ -2502,6 +2605,92 @@
           }
         },
         "summary": "Create Version"
+      }
+    },
+    "/v1/schemas/{schema_id}/validate": {
+      "post": {
+        "operationId": "validate_schema_payload_v1_schemas__schema_id__validate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "schema_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{1,255}$",
+              "title": "Schema Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SchemaValidateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaValidateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Validate Schema Payload"
       }
     },
     "/v1/schemas/{schema_id}/versions/{version}/activate": {

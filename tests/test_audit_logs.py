@@ -114,3 +114,11 @@ def test_audit_metadata_helper_rejects_unapproved_fields():
             request_id="request-id",
             metadata={"payload": "must-not-be-stored"},
         )
+    with pytest.raises(ValueError, match="requires schema_id and version"):
+        receiver.make_audit_log(
+            action=receiver.AuditAction.SCHEMA_VERSION_CREATED,
+            resource_type="schema",
+            resource_id="order",
+            request_id="request-id",
+            metadata={"schema_id": "order"},
+        )
