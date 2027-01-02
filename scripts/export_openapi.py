@@ -41,7 +41,16 @@ if __name__ == "__main__":
     # The API reads settings at import time. Isolate this CLI process from local
     # configuration, including .env, before loading it.
     sys.path.insert(0, str(ROOT))
+
+    # Preserve essential OS environment variables, especially on Windows.
+    os_environment = {
+        key: os.environ[key]
+        for key in ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP")
+        if key in os.environ
+    }
+
     os.environ.clear()
+    os.environ.update(os_environment)
     os.environ.update(
         DATABASE_URL="sqlite://",
         PYTHON_DOTENV_DISABLED="1",
