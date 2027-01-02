@@ -230,6 +230,8 @@ class AuditAction(StrEnum):
     DESTINATION_DELETED = "destination.deleted"
     SECRET_ROTATED = "secret.rotated"
     API_KEY_REVOKED = "api_key.revoked"
+    SCHEMA_VERSION_CREATED = "schema.version_created"
+    SCHEMA_VERSION_ACTIVATED = "schema.version_activated"
 
 
 AUDIT_METADATA_ALLOWLIST = {
@@ -239,6 +241,8 @@ AUDIT_METADATA_ALLOWLIST = {
     AuditAction.DESTINATION_DELETED: frozenset(),
     AuditAction.SECRET_ROTATED: frozenset(),
     AuditAction.API_KEY_REVOKED: frozenset(),
+    AuditAction.SCHEMA_VERSION_CREATED: frozenset({"schema_id", "version"}),
+    AuditAction.SCHEMA_VERSION_ACTIVATED: frozenset({"schema_id", "version"}),
 }
 
 
@@ -395,6 +399,11 @@ def make_audit_log(
     allowed_keys = AUDIT_METADATA_ALLOWLIST[action]
     if not set(details).issubset(allowed_keys):
         raise ValueError("audit metadata contains an unsupported field")
+    if action in (
+        AuditAction.SCHEMA_VERSION_CREATED,
+        AuditAction.SCHEMA_VERSION_ACTIVATED,
+    ) and set(details) != allowed_keys:
+        raise ValueError("schema audit metadata requires schema_id and version")
     if any(not isinstance(value, str) or len(value) > 255 for value in details.values()):
         raise ValueError("audit metadata values must be bounded strings")
     if len(resource_type) > 64 or len(resource_id) > 255:
@@ -413,6 +422,16 @@ def make_audit_log(
         actor_id=None,
         request_id=request_id,
         audit_metadata=details,
+    )
+
+
+def make_schema_audit_log(action: str, schema_id: str, version: int) -> AuditLog:
+    return make_audit_log(
+        action=AuditAction(action),
+        resource_type="schema",
+        resource_id=schema_id,
+        request_id=None,
+        metadata={"schema_id": schema_id, "version": str(version)},
     )
 
 
@@ -999,7 +1018,7 @@ def test_webhook(payload: dict[str, Any]):
     return {"received": True, "message": "Webhook successfully delivered"}
 
 
-app.include_router(create_schema_router(require_api_key))
+app.include_router(create_schema_router(require_api_key, make_schema_audit_log))
 app.include_router(
     create_console_router(
         auth_dependency=require_api_key,

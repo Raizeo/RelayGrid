@@ -136,6 +136,36 @@ def test_audit_log_indexes_and_immutability(postgres):
             db.commit()
 
 
+def test_schema_compatibility_and_audit_metadata_constraints(postgres):
+    with pytest.raises(IntegrityError):
+        with postgres() as db:
+            db.add(
+                EventSchemaVersion(
+                    schema_id="order",
+                    version=1,
+                    document={"type": "object"},
+                    compatibility_mode="UNSAFE",
+                )
+            )
+            db.commit()
+
+    with pytest.raises(IntegrityError):
+        with postgres() as db:
+            db.add(
+                AuditLog(
+                    action="schema.version_created",
+                    resource_type="schema",
+                    resource_id="order",
+                    audit_metadata={
+                        "schema_id": "order",
+                        "version": "1",
+                        "payload": "must-not-be-stored",
+                    },
+                )
+            )
+            db.commit()
+
+
 def test_migration_can_run_again(postgres, migrate):
     engine = postgres.kw["bind"]
     before = {table: columns(engine, table) for table in inspect(engine).get_table_names()}
@@ -752,7 +782,9 @@ def test_concurrent_schema_versions_and_activations(postgres):
 
     routes = {
         route.name: route.endpoint
-        for route in schema_api.create_schema_router(receiver.require_api_key).routes
+        for route in schema_api.create_schema_router(
+            receiver.require_api_key, receiver.make_schema_audit_log
+        ).routes
     }
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert sorted(pool.map(create, range(16))) == list(range(1, 17))
