@@ -138,12 +138,22 @@ def test_metrics_endpoint_exposes_prometheus_text_and_respects_toggle(client, mo
     assert disabled.status_code == 404
 
 
+def assert_hidden_metrics(response):
+    assert response.status_code == 404
+    assert response.json() == {
+        "error": {
+            "code": "not_found",
+            "message": "Not Found",
+            "request_id": response.headers["X-Request-ID"],
+        }
+    }
+    assert "relaygrid_" not in response.text
+
+
 def test_metrics_disabled_access_mode_returns_non_revealing_404(client, monkeypatch):
     monkeypatch.setenv("METRICS_ACCESS", "disabled")
     response = client.get("/metrics")
-    assert response.status_code == 404
-    assert response.json() == {"detail": "Not Found"}
-    assert "relaygrid_" not in response.text
+    assert_hidden_metrics(response)
     assert client.get("/health").status_code == 200
 
 
@@ -153,18 +163,14 @@ def test_metrics_api_key_access_mode(client, monkeypatch):
     # No key configured (auth-disabled fixture): fail closed, never open.
     monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
     unconfigured = client.get("/metrics")
-    assert unconfigured.status_code == 404
-    assert "relaygrid_" not in unconfigured.text
+    assert_hidden_metrics(unconfigured)
 
     monkeypatch.setenv("RELAYGRID_API_KEY", "metrics-access-secret")
     denied = client.get("/metrics")
-    assert denied.status_code == 404
-    assert denied.json() == {"detail": "Not Found"}
-    assert "relaygrid_" not in denied.text
+    assert_hidden_metrics(denied)
 
     wrong = client.get("/metrics", headers={"X-API-Key": "wrong"})
-    assert wrong.status_code == 404
-    assert "relaygrid_" not in wrong.text
+    assert_hidden_metrics(wrong)
 
     allowed = client.get("/metrics", headers={"X-API-Key": "metrics-access-secret"})
     assert allowed.status_code == 200

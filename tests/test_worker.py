@@ -7,6 +7,7 @@ from pathlib import Path
 from random import Random
 from threading import Event as SignalEvent, Thread
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -57,7 +58,8 @@ def test_worker_shutdown_drains_inflight_delivery_and_closes_metrics(monkeypatch
         assert release.wait(2)
         completed.set()
 
-    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    start_metrics = Mock(return_value=server)
+    monkeypatch.setattr(worker, "start_worker_metrics_server", start_metrics)
     monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
     monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
     monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
@@ -73,6 +75,7 @@ def test_worker_shutdown_drains_inflight_delivery_and_closes_metrics(monkeypatch
         worker_thread.join(1)
         assert not worker_thread.is_alive()
         assert completed.is_set()
+        start_metrics.assert_called_once_with()
         assert server.shutdown_called
         assert server.close_called
     finally:

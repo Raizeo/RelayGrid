@@ -735,8 +735,6 @@ def run_worker() -> None:
     metrics_server = None
     health_server = None
 
-    metrics_server = start_worker_metrics_server()
-
     pool = ThreadPoolExecutor(
         max_workers=WORKER_CONCURRENCY,
         thread_name_prefix="relaygrid-delivery",
