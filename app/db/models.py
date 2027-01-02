@@ -107,7 +107,7 @@ class EventSchemaBinding(Base):
     __tablename__ = "event_schema_bindings"
     __table_args__ = (
         CheckConstraint(
-            "enforcement_mode IN ('enforced', 'audit_only')",
+            "enforcement_mode = 'enforced' OR enforcement_mode = 'audit_only'",
             name="ck_event_schema_bindings_mode",
         ),
     )

@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS event_schema_bindings (
     enforcement_mode varchar(20) NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT ck_event_schema_bindings_mode CHECK (enforcement_mode IN ('enforced', 'audit_only'))
+    CONSTRAINT ck_event_schema_bindings_mode CHECK (enforcement_mode = 'enforced' OR enforcement_mode = 'audit_only')
 );
 CREATE TABLE IF NOT EXISTS event_schema_deprecations (
     schema_id varchar(255) NOT NULL,
