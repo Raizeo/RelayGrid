@@ -71,6 +71,10 @@ class WorkerSettings:
     event_retention_interval_seconds: float = 60.0
     # repr=False keeps the secret out of logged or printed settings.
     delivery_signing_secret: str | None = field(default=None, repr=False)
+    delivery_ca_bundle_path: str | None = None
+    delivery_client_cert_path: str | None = None
+    delivery_client_key_path: str | None = None
+    delivery_client_key_password: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -264,6 +268,14 @@ def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
     )
 
 
+def _parse_optional_path(env: Mapping[str, str], name: str) -> str | None:
+    raw = env.get(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
 def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     delivery_timeout = _parse_float(env, "DELIVERY_TIMEOUT_SECONDS", 10.0, min_value=0.1)
 
@@ -291,8 +303,29 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     # A non-blank secret is used exactly as given, so it matches the receiver's copy.
     signing_secret = env.get("DELIVERY_SIGNING_SECRET") or ""
 
+    ca_bundle_path = _parse_optional_path(env, "DELIVERY_CA_BUNDLE_PATH")
+    client_cert_path = _parse_optional_path(env, "DELIVERY_CLIENT_CERT_PATH")
+    client_key_path = _parse_optional_path(env, "DELIVERY_CLIENT_KEY_PATH")
+    raw_key_password = env.get("DELIVERY_CLIENT_KEY_PASSWORD") or ""
+    client_key_password = raw_key_password if raw_key_password.strip() else None
+
+    if bool(client_cert_path) != bool(client_key_path):
+        raise SettingsError(
+            "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH "
+            "must both be set together"
+        )
+    if client_key_password is not None and not (client_cert_path and client_key_path):
+        raise SettingsError(
+            "DELIVERY_CLIENT_KEY_PASSWORD requires both "
+            "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH"
+        )
+
     return WorkerSettings(
         delivery_signing_secret=signing_secret if signing_secret.strip() else None,
+        delivery_ca_bundle_path=ca_bundle_path,
+        delivery_client_cert_path=client_cert_path,
+        delivery_client_key_path=client_key_path,
+        delivery_client_key_password=client_key_password,
         delivery_url=_parse_http_url(env, "DELIVERY_URL", "http://127.0.0.1:8001/webhooks/test"),
         allow_insecure_http_destinations=parse_bool_str(
             env.get("ALLOW_INSECURE_HTTP_DESTINATIONS"),

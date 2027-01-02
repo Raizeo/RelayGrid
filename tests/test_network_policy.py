@@ -1,8 +1,13 @@
 import http.server
 import ipaddress
 import logging
+import os
+import shutil
 import socket
+import ssl
+import subprocess
 import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -10,11 +15,14 @@ import pytest
 from sqlalchemy import select
 
 from app.db.models import DeliveryAttempt, Event
+from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import (
     NetworkPolicy,
+    NetworkPolicyError,
     PinnedNetworkBackend,
     SSRFBlockedError,
     SSRFProtectedTransport,
+    build_delivery_ssl_context,
     is_blocked_ip,
     parse_ip_literal,
     validate_destination_url,
@@ -337,3 +345,470 @@ def test_worker_records_ssrf_block_as_non_retryable_without_leaking_ip(database,
 def test_settings_rejects_invalid_delivery_allowed_hosts():
     with pytest.raises(SettingsError, match="DELIVERY_ALLOWED_HOSTS"):
         load_settings(env={"DATABASE_URL": "sqlite://", "DELIVERY_ALLOWED_HOSTS": "api:notaport"})
+
+
+def _run_openssl(args: list[str], *, env: dict[str, str] | None = None) -> None:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("openssl CLI is not available")
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    subprocess.run(
+        [openssl, *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=merged_env,
+    )
+
+
+def _create_ca(tmp_path, prefix: str):
+    key = tmp_path / f"{prefix}.key"
+    cert = tmp_path / f"{prefix}.crt"
+    _run_openssl(
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            f"/CN={prefix}",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ]
+    )
+    return cert, key
+
+
+def _issue_cert(
+    tmp_path,
+    prefix: str,
+    *,
+    ca_cert,
+    ca_key,
+    cn: str,
+    ext_lines: list[str],
+    passphrase: str | None = None,
+):
+    key = tmp_path / f"{prefix}.key"
+    csr = tmp_path / f"{prefix}.csr"
+    cert = tmp_path / f"{prefix}.crt"
+    ext = tmp_path / f"{prefix}.ext"
+    ext.write_text("\n".join(ext_lines) + "\n", encoding="utf-8")
+
+    _run_openssl(["genrsa", "-out", str(key), "2048"])
+    if passphrase is not None:
+        enc_key = tmp_path / f"{prefix}_enc.key"
+        _run_openssl(
+            [
+                "pkcs8",
+                "-topk8",
+                "-v2",
+                "aes-256-cbc",
+                "-in",
+                str(key),
+                "-out",
+                str(enc_key),
+                "-passout",
+                "env:RELAYGRID_TEST_KEY_PASS",
+            ],
+            env={"RELAYGRID_TEST_KEY_PASS": passphrase},
+        )
+        key = enc_key
+
+    env = {"RELAYGRID_TEST_KEY_PASS": passphrase} if passphrase is not None else None
+    csr_cmd = [
+        "req",
+        "-new",
+        "-key",
+        str(key),
+        "-out",
+        str(csr),
+        "-subj",
+        f"/CN={cn}",
+    ]
+    if passphrase is not None:
+        csr_cmd += ["-passin", "env:RELAYGRID_TEST_KEY_PASS"]
+    _run_openssl(csr_cmd, env=env)
+
+    _run_openssl(
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(csr),
+            "-CA",
+            str(ca_cert),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-extfile",
+            str(ext),
+        ]
+    )
+    return cert, key
+
+
+@pytest.fixture
+def tls_material(tmp_path):
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl CLI is not available")
+    passphrase = "ephemeral-test-key-passphrase"
+    ca_cert, ca_key = _create_ca(tmp_path, "relaygrid-test-ca")
+    other_ca_cert, other_ca_key = _create_ca(tmp_path, "relaygrid-untrusted-ca")
+
+    server_cert, server_key = _issue_cert(
+        tmp_path,
+        "server",
+        ca_cert=ca_cert,
+        ca_key=ca_key,
+        cn="hooks.local",
+        ext_lines=[
+            "subjectAltName=DNS:hooks.local,IP:127.0.0.1",
+            "extendedKeyUsage=serverAuth",
+        ],
+    )
+    mismatch_cert, mismatch_key = _issue_cert(
+        tmp_path,
+        "server-mismatch",
+        ca_cert=ca_cert,
+        ca_key=ca_key,
+        cn="wrong.example",
+        ext_lines=[
+            "subjectAltName=DNS:wrong.example",
+            "extendedKeyUsage=serverAuth",
+        ],
+    )
+    untrusted_server_cert, untrusted_server_key = _issue_cert(
+        tmp_path,
+        "server-untrusted",
+        ca_cert=other_ca_cert,
+        ca_key=other_ca_key,
+        cn="hooks.local",
+        ext_lines=[
+            "subjectAltName=DNS:hooks.local,IP:127.0.0.1",
+            "extendedKeyUsage=serverAuth",
+        ],
+    )
+    client_cert, client_key = _issue_cert(
+        tmp_path,
+        "client",
+        ca_cert=ca_cert,
+        ca_key=ca_key,
+        cn="relaygrid-worker",
+        ext_lines=["extendedKeyUsage=clientAuth"],
+    )
+    enc_client_cert, enc_client_key = _issue_cert(
+        tmp_path,
+        "client-enc",
+        ca_cert=ca_cert,
+        ca_key=ca_key,
+        cn="relaygrid-worker-enc",
+        ext_lines=["extendedKeyUsage=clientAuth"],
+        passphrase=passphrase,
+    )
+    other_client_cert, other_client_key = _issue_cert(
+        tmp_path,
+        "client-other",
+        ca_cert=other_ca_cert,
+        ca_key=other_ca_key,
+        cn="other-worker",
+        ext_lines=["extendedKeyUsage=clientAuth"],
+    )
+    return SimpleNamespace(
+        tmp_path=tmp_path,
+        passphrase=passphrase,
+        ca_cert=ca_cert,
+        other_ca_cert=other_ca_cert,
+        server_cert=server_cert,
+        server_key=server_key,
+        mismatch_cert=mismatch_cert,
+        mismatch_key=mismatch_key,
+        untrusted_server_cert=untrusted_server_cert,
+        untrusted_server_key=untrusted_server_key,
+        client_cert=client_cert,
+        client_key=client_key,
+        enc_client_cert=enc_client_cert,
+        enc_client_key=enc_client_key,
+        other_client_cert=other_client_cert,
+        other_client_key=other_client_key,
+    )
+
+
+@contextmanager
+def _local_https_server(
+    cert_file,
+    key_file,
+    *,
+    ca_file=None,
+    require_client_cert: bool = False,
+):
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            received.append(
+                SimpleNamespace(
+                    path=self.path,
+                    host=self.headers.get("Host"),
+                    body=body,
+                )
+            )
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    server_ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+    if require_client_cert:
+        assert ca_file is not None
+        server_ctx.load_verify_locations(cafile=str(ca_file))
+        server_ctx.verify_mode = ssl.CERT_REQUIRED
+    server.socket = server_ctx.wrap_socket(server.socket, server_side=True)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port, received
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _pinned_local_policy(port: int) -> NetworkPolicy:
+    def local_resolver(host: str, target_port: int):
+        assert host == "hooks.local"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", target_port))]
+
+    return NetworkPolicy(
+        allow_insecure_http=False,
+        allowed_hosts=(f"hooks.local:{port}",),
+        resolver=local_resolver,
+    )
+
+
+def test_build_delivery_ssl_context_defaults_and_enforced_flags(tls_material):
+    assert build_delivery_ssl_context() is None
+    ctx = build_delivery_ssl_context(ca_bundle_path=str(tls_material.ca_cert))
+    assert ctx is not None
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert ctx.check_hostname is True
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_build_delivery_ssl_context_rejects_invalid_tls_inputs(tls_material):
+    missing = str(tls_material.tmp_path / "does-not-exist.pem")
+    malformed = tls_material.tmp_path / "malformed.pem"
+    malformed.write_text("NOT-A-VALID-PEM-SECRET-MARKER", encoding="utf-8")
+
+    bad_cases = [
+        {"ca_bundle_path": missing},
+        {"ca_bundle_path": str(tls_material.tmp_path)},
+        {"ca_bundle_path": str(malformed)},
+        {
+            "client_cert_path": missing,
+            "client_key_path": str(tls_material.client_key),
+        },
+        {
+            "client_cert_path": str(tls_material.client_cert),
+            "client_key_path": missing,
+        },
+        {
+            "client_cert_path": str(tls_material.client_cert),
+            "client_key_path": str(tls_material.other_client_key),
+        },
+        {
+            "client_cert_path": str(tls_material.enc_client_cert),
+            "client_key_path": str(tls_material.enc_client_key),
+        },
+        {
+            "client_cert_path": str(tls_material.enc_client_cert),
+            "client_key_path": str(tls_material.enc_client_key),
+            "client_key_password": "wrong-secret-password",
+        },
+    ]
+    for kwargs in bad_cases:
+        with pytest.raises(NetworkPolicyError) as exc_info:
+            build_delivery_ssl_context(**kwargs)
+        message = str(exc_info.value)
+        assert "wrong-secret-password" not in message
+        assert "NOT-A-VALID-PEM-SECRET-MARKER" not in message
+        assert tls_material.passphrase not in message
+
+
+def test_build_delivery_ssl_context_rejects_unreadable_file(tls_material):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX file permission checks")
+    unreadable = tls_material.tmp_path / "unreadable-ca.pem"
+    unreadable.write_bytes(tls_material.ca_cert.read_bytes())
+    os.chmod(unreadable, 0o000)
+    try:
+        with pytest.raises(NetworkPolicyError, match="not readable"):
+            build_delivery_ssl_context(ca_bundle_path=str(unreadable))
+    finally:
+        os.chmod(unreadable, 0o600)
+
+
+def test_custom_ca_accepts_trusted_server_and_rejects_untrusted_ca(tls_material):
+    ctx = build_delivery_ssl_context(ca_bundle_path=str(tls_material.ca_cert))
+    with _local_https_server(
+        tls_material.server_cert, tls_material.server_key
+    ) as (port, received):
+        transport = SSRFProtectedTransport(
+            policy=_pinned_local_policy(port),
+            verify=ctx,
+        )
+        with httpx.Client(transport=transport, follow_redirects=False) as client:
+            response = client.post(
+                f"https://hooks.local:{port}/webhooks/test",
+                json={"ok": True},
+            )
+        assert response.status_code == 204
+        assert len(received) == 1
+        assert received[0].host == f"hooks.local:{port}"
+
+    with _local_https_server(
+        tls_material.untrusted_server_cert, tls_material.untrusted_server_key
+    ) as (port, _received):
+        transport = SSRFProtectedTransport(
+            policy=_pinned_local_policy(port),
+            verify=ctx,
+        )
+        with httpx.Client(transport=transport, follow_redirects=False) as client:
+            with pytest.raises(httpx.RequestError) as exc_info:
+                client.post(
+                    f"https://hooks.local:{port}/webhooks/test",
+                    json={"ok": True},
+                )
+        assert (
+            classify_delivery_failure(error=exc_info.value)
+            == DeliveryErrorCode.TLS_ERROR
+        )
+
+
+def test_custom_ca_rejects_hostname_mismatch_with_tls_error(tls_material):
+    ctx = build_delivery_ssl_context(ca_bundle_path=str(tls_material.ca_cert))
+    with _local_https_server(
+        tls_material.mismatch_cert, tls_material.mismatch_key
+    ) as (port, _received):
+        transport = SSRFProtectedTransport(
+            policy=_pinned_local_policy(port),
+            verify=ctx,
+        )
+        with httpx.Client(transport=transport, follow_redirects=False) as client:
+            with pytest.raises(httpx.RequestError) as exc_info:
+                client.post(
+                    f"https://hooks.local:{port}/webhooks/test",
+                    json={"ok": True},
+                )
+        assert (
+            classify_delivery_failure(error=exc_info.value)
+            == DeliveryErrorCode.TLS_ERROR
+        )
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_mtls_delivery_succeeds_with_client_cert_and_key(tls_material, encrypted):
+    if encrypted:
+        cert_path = str(tls_material.enc_client_cert)
+        key_path = str(tls_material.enc_client_key)
+        password = tls_material.passphrase
+    else:
+        cert_path = str(tls_material.client_cert)
+        key_path = str(tls_material.client_key)
+        password = None
+
+    ctx = build_delivery_ssl_context(
+        ca_bundle_path=str(tls_material.ca_cert),
+        client_cert_path=cert_path,
+        client_key_path=key_path,
+        client_key_password=password,
+    )
+    with _local_https_server(
+        tls_material.server_cert,
+        tls_material.server_key,
+        ca_file=tls_material.ca_cert,
+        require_client_cert=True,
+    ) as (port, received):
+        transport = SSRFProtectedTransport(
+            policy=_pinned_local_policy(port),
+            verify=ctx,
+        )
+        with httpx.Client(transport=transport, follow_redirects=False) as client:
+            response = client.post(
+                f"https://hooks.local:{port}/webhooks/test",
+                json={"mtls": True},
+            )
+        assert response.status_code == 204
+        assert len(received) == 1
+
+
+def test_mtls_missing_client_cert_rejected_with_tls_error(tls_material):
+    ctx = build_delivery_ssl_context(ca_bundle_path=str(tls_material.ca_cert))
+    with _local_https_server(
+        tls_material.server_cert,
+        tls_material.server_key,
+        ca_file=tls_material.ca_cert,
+        require_client_cert=True,
+    ) as (port, _received):
+        transport = SSRFProtectedTransport(
+            policy=_pinned_local_policy(port),
+            verify=ctx,
+        )
+        with httpx.Client(transport=transport, follow_redirects=False) as client:
+            with pytest.raises(httpx.RequestError) as exc_info:
+                client.post(
+                    f"https://hooks.local:{port}/webhooks/test",
+                    json={"mtls": False},
+                )
+        assert (
+            classify_delivery_failure(error=exc_info.value)
+            == DeliveryErrorCode.TLS_ERROR
+        )
+
+
+def test_ssrf_and_dns_pinning_still_blocked_with_custom_ssl_context(
+    tls_material, monkeypatch
+):
+    connected = []
+
+    class FakeSocket:
+        def __init__(self, family, socktype):
+            connected.append((family, socktype))
+
+    monkeypatch.setattr(socket, "socket", FakeSocket)
+    ctx = build_delivery_ssl_context(ca_bundle_path=str(tls_material.ca_cert))
+
+    def private_resolver(_host: str, port: int):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.12", port))]
+
+    policy = NetworkPolicy(allow_insecure_http=False, resolver=private_resolver)
+    transport = SSRFProtectedTransport(policy=policy, verify=ctx)
+    with httpx.Client(transport=transport, follow_redirects=False) as client:
+        with pytest.raises(SSRFBlockedError):
+            client.post("https://169.254.169.254/latest/meta-data/", json={})
+        with pytest.raises(SSRFBlockedError):
+            client.post("https://internal.example/webhook", json={})
+
+    assert connected == []
