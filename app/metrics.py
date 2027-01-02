@@ -2,7 +2,7 @@ import os
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest
 
-from app.settings import parse_bool_str
+from app.settings import parse_bool_str, parse_metrics_access
 
 
 def metrics_enabled() -> bool:
@@ -10,11 +10,20 @@ def metrics_enabled() -> bool:
     return parse_bool_str(os.getenv("METRICS_ENABLED"), name="METRICS_ENABLED", default=True)
 
 
+def metrics_access_mode() -> str:
+    """Return the live /metrics exposure policy: public, api_key, or disabled."""
+    return parse_metrics_access(os.getenv("METRICS_ACCESS"))
+
+
 EVENTS_INGESTED_TOTAL = Counter(
     "relaygrid_events_ingested_total",
     "Total number of event ingestion requests by outcome.",
     labelnames=("outcome",),
 )
+
+INGESTION_OUTCOMES = ("accepted", "duplicate", "conflict", "rejected", "error")
+for _outcome in INGESTION_OUTCOMES:
+    EVENTS_INGESTED_TOTAL.labels(outcome=_outcome)
 
 EVENTS_REPLAYED_TOTAL = Counter(
     "relaygrid_events_replayed_total",

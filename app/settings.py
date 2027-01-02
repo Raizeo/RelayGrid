@@ -7,6 +7,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -17,6 +18,7 @@ from app.delivery.network_policy import AllowlistEntry, NetworkPolicyError
 VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"})
 TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+METRICS_ACCESS_VALUES = frozenset({"public", "api_key", "disabled"})
 
 
 class SettingsError(ValueError):
@@ -38,6 +40,7 @@ class ApiSettings:
     """HTTP API receiver settings."""
 
     api_key: str | None = None
+    metrics_access: Literal["public", "api_key", "disabled"] = "public"
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
 
@@ -50,6 +53,7 @@ class WorkerSettings:
     allow_insecure_http_destinations: bool = False
     delivery_allowed_hosts: tuple[str, ...] = ()
     delivery_timeout_seconds: float = 10.0
+    shutdown_grace_seconds: float = 20.0
     delivery_max_response_bytes: int = 65_536
     processing_lease_seconds: float = 60.0
     max_delivery_attempts: int = 5
@@ -61,12 +65,19 @@ class WorkerSettings:
     retry_after_max_seconds: float = 86_400.0
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9000
+    health_host: str = "0.0.0.0"
+    health_port: int = 9001
+    health_max_stall_seconds: float = 35.0
     queue_metrics_refresh_seconds: float = 15.0
     event_retention_days: int = 30
     event_retention_batch_size: int = 100
     event_retention_interval_seconds: float = 60.0
     # repr=False keeps the secret out of logged or printed settings.
     delivery_signing_secret: str | None = field(default=None, repr=False)
+    delivery_ca_bundle_path: str | None = None
+    delivery_client_cert_path: str | None = None
+    delivery_client_key_path: str | None = None
+    delivery_client_key_password: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -148,6 +159,16 @@ def parse_bool_str(raw: str | None, *, name: str, default: bool) -> bool:
     if normalized in FALSE_VALUES:
         return False
     raise SettingsError(f"{name} must be a boolean (true/false, 1/0, yes/no, on/off)")
+
+
+def parse_metrics_access(raw: str | None, *, name: str = "METRICS_ACCESS", default: str = "public") -> str:
+    """Parse the /metrics exposure policy with explicit validation."""
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized not in METRICS_ACCESS_VALUES:
+        raise SettingsError(f"{name} must be one of api_key, disabled, public")
+    return normalized
 
 
 def _parse_http_url(env: Mapping[str, str], name: str, default: str) -> str:
@@ -253,15 +274,42 @@ def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
 def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
     raw_key = env.get("RELAYGRID_API_KEY")
     api_key = raw_key if raw_key else None
+    metrics_access = parse_metrics_access(env.get("METRICS_ACCESS"))
+    if metrics_access == "api_key" and not (api_key and api_key.strip()):
+        raise SettingsError("METRICS_ACCESS=api_key requires RELAYGRID_API_KEY to be configured")
     return ApiSettings(
         api_key=api_key,
+        metrics_access=metrics_access,
         cors_origins=_parse_cors_origins(env),
         max_event_payload_bytes=_parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024),
     )
 
 
+def _parse_optional_path(env: Mapping[str, str], name: str) -> str | None:
+    raw = env.get(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
 def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     delivery_timeout = _parse_float(env, "DELIVERY_TIMEOUT_SECONDS", 10.0, min_value=0.1)
+
+    poll_interval = _parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1)
+    health_port = _parse_int(env, "WORKER_HEALTH_PORT", 9001, min_value=1, max_value=65535)
+    metrics_port = _parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535)
+    metrics_enabled = parse_bool_str(
+        env.get("METRICS_ENABLED"), name="METRICS_ENABLED", default=True
+    )
+    if metrics_enabled and health_port > 0 and health_port == metrics_port:
+        raise SettingsError("WORKER_HEALTH_PORT must differ from WORKER_METRICS_PORT")
+    health_min_stall = delivery_timeout + poll_interval
+
+    shutdown_grace = _parse_float(
+        env, "WORKER_SHUTDOWN_GRACE_SECONDS", 20.0, min_value=delivery_timeout
+    )
+
     min_lease = delivery_timeout + 1.0
     processing_lease = _parse_float(env, "PROCESSING_LEASE_SECONDS", 60.0, min_value=min_lease)
 
@@ -272,8 +320,29 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     # A non-blank secret is used exactly as given, so it matches the receiver's copy.
     signing_secret = env.get("DELIVERY_SIGNING_SECRET") or ""
 
+    ca_bundle_path = _parse_optional_path(env, "DELIVERY_CA_BUNDLE_PATH")
+    client_cert_path = _parse_optional_path(env, "DELIVERY_CLIENT_CERT_PATH")
+    client_key_path = _parse_optional_path(env, "DELIVERY_CLIENT_KEY_PATH")
+    raw_key_password = env.get("DELIVERY_CLIENT_KEY_PASSWORD") or ""
+    client_key_password = raw_key_password if raw_key_password.strip() else None
+
+    if bool(client_cert_path) != bool(client_key_path):
+        raise SettingsError(
+            "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH "
+            "must both be set together"
+        )
+    if client_key_password is not None and not (client_cert_path and client_key_path):
+        raise SettingsError(
+            "DELIVERY_CLIENT_KEY_PASSWORD requires both "
+            "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH"
+        )
+
     return WorkerSettings(
         delivery_signing_secret=signing_secret if signing_secret.strip() else None,
+        delivery_ca_bundle_path=ca_bundle_path,
+        delivery_client_cert_path=client_cert_path,
+        delivery_client_key_path=client_key_path,
+        delivery_client_key_password=client_key_password,
         delivery_url=_parse_http_url(env, "DELIVERY_URL", "http://127.0.0.1:8001/webhooks/test"),
         allow_insecure_http_destinations=parse_bool_str(
             env.get("ALLOW_INSECURE_HTTP_DESTINATIONS"),
@@ -282,19 +351,28 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         ),
         delivery_allowed_hosts=_parse_allowed_hosts(env),
         delivery_timeout_seconds=delivery_timeout,
+        shutdown_grace_seconds=shutdown_grace,
         delivery_max_response_bytes=_parse_int(env, "DELIVERY_MAX_RESPONSE_BYTES", 65_536, min_value=0),
         processing_lease_seconds=processing_lease,
         max_delivery_attempts=_parse_int(env, "MAX_DELIVERY_ATTEMPTS", 5, min_value=1),
         batch_size=_parse_int(env, "WORKER_BATCH_SIZE", 10, min_value=1),
         concurrency=_parse_int(env, "WORKER_CONCURRENCY", 4, min_value=1),
-        poll_interval_seconds=_parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1),
+        poll_interval_seconds=poll_interval,
         retry_backoff_base_seconds=retry_base,
         retry_backoff_max_seconds=retry_max,
         retry_after_max_seconds=_parse_float(
             env, "RETRY_AFTER_MAX_SECONDS", 86_400.0, min_value=0.0
         ),
         metrics_host=_parse_non_empty_str(env, "WORKER_METRICS_HOST", "127.0.0.1"),
-        metrics_port=_parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535),
+        metrics_port=metrics_port,
+        health_host=_parse_non_empty_str(env, "WORKER_HEALTH_HOST", "0.0.0.0"),
+        health_port=health_port,
+        health_max_stall_seconds=_parse_float(
+            env,
+            "WORKER_HEALTH_MAX_STALL_SECONDS",
+            max(35.0, health_min_stall),
+            min_value=health_min_stall,
+        ),
         queue_metrics_refresh_seconds=_parse_float(
             env, "QUEUE_METRICS_REFRESH_SECONDS", 15.0, min_value=0.1
         ),

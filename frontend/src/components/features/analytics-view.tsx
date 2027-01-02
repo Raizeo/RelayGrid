@@ -12,7 +12,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ApiError, getAnalyticsSummary } from "@/lib/api";
+import { RelayGridApiError, getAnalyticsSummary, isAbortError } from "@/lib/api";
 import { formatDuration, formatPercent } from "@/lib/format";
 import type { AnalyticsSummary, TimeRange } from "@/lib/types";
 import { useApp } from "@/components/providers/app-provider";
@@ -30,7 +30,7 @@ export function AnalyticsView() {
   const [range, setRange] = useState<TimeRange>("7d");
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<RelayGridApiError | null>(null);
   const [reload, setReload] = useState(0);
 
   useEffect(() => {
@@ -39,11 +39,15 @@ export function AnalyticsView() {
       .then((data) => {
         if (controller.signal.aborted) return;
         setSummary(data);
-        setError("");
+        setError(null);
       })
       .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setError(err instanceof ApiError ? err.detail : "Could not load analytics summary.");
+        if (isAbortError(err, controller.signal)) return;
+        setError(
+          err instanceof RelayGridApiError
+            ? err
+            : new RelayGridApiError(0, "Could not load analytics summary."),
+        );
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -83,7 +87,14 @@ export function AnalyticsView() {
         }
       />
 
-      {error && <ErrorBanner detail={error} />}
+      {error && (
+        <ErrorBanner
+          detail={error.detail}
+          code={error.code}
+          requestId={error.requestId}
+          details={error.details}
+        />
+      )}
 
       <div className="metric-grid">
         <MetricCard

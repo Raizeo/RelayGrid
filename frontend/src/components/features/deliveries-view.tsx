@@ -1,8 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Activity, AlertCircle, CheckCircle2, Clock3, RefreshCw } from "lucide-react";
-import { ApiError, getAnalyticsSummary, getEvent, listAllAttempts } from "@/lib/api";
+import {
+  RelayGridApiError,
+  getAnalyticsSummary,
+  getEvent,
+  isAbortError,
+  listAllAttempts,
+} from "@/lib/api";
 import { formatDuration, formatRelative, formatUtc, shortId } from "@/lib/format";
 import type { AnalyticsSummary, ApiEvent, AttemptStatus, ConsoleAttemptItem } from "@/lib/types";
 import { useApp } from "@/components/providers/app-provider";
@@ -27,9 +33,16 @@ export function DeliveriesView() {
   const [total, setTotal] = useState(0);
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<RelayGridApiError | null>(null);
   const [reload, setReload] = useState(0);
   const [selectedEvent, setSelectedEvent] = useState<ApiEvent | null>(null);
+  const drawerRequestRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      drawerRequestRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -50,11 +63,15 @@ export function DeliveriesView() {
         setAttempts(page.items);
         setTotal(page.total);
         setSummary(analytics);
-        setError("");
+        setError(null);
       })
       .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setError(err instanceof ApiError ? err.detail : "Could not load delivery attempts.");
+        if (isAbortError(err, controller.signal)) return;
+        setError(
+          err instanceof RelayGridApiError
+            ? err
+            : new RelayGridApiError(0, "Could not load delivery attempts."),
+        );
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -64,15 +81,30 @@ export function DeliveriesView() {
   }, [offset, statusFilter, reload, apiVersion]);
 
   const openEvent = async (eventId: string) => {
+    drawerRequestRef.current?.abort();
+    const controller = new AbortController();
+    drawerRequestRef.current = controller;
     try {
-      const event = await getEvent(eventId);
+      const event = await getEvent(eventId, controller.signal);
+      if (controller.signal.aborted) return;
       setSelectedEvent(event);
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
+      const description =
+        err instanceof RelayGridApiError
+          ? err.requestId
+            ? `${err.detail} (Request ID: ${err.requestId})`
+            : err.detail
+          : "Event unavailable.";
       notify({
         tone: "error",
         title: "Could not open event",
-        description: err instanceof ApiError ? err.detail : "Event unavailable.",
+        description,
       });
+    } finally {
+      if (drawerRequestRef.current === controller) {
+        drawerRequestRef.current = null;
+      }
     }
   };
 
@@ -158,7 +190,12 @@ export function DeliveriesView() {
 
         {error && (
           <div style={{ padding: 16 }}>
-            <ErrorBanner detail={error} />
+            <ErrorBanner
+              detail={error.detail}
+              code={error.code}
+              requestId={error.requestId}
+              details={error.details}
+            />
           </div>
         )}
 

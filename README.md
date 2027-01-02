@@ -77,10 +77,16 @@ RelayGrid currently addresses these challenges through:
 - Retry scheduling, dead-letter status, processing leases, and concurrent worker claims.
 - Event listing, detail/attempt inspection, and replay endpoints.
 - Health and readiness endpoints, request IDs, structured logs, and generated OpenAPI docs.
+- [Operator commands](docs/deployment/production.md#operator-commands) that read the queue and release expired leases without the API.
 
 Tenant isolation, persisted destination management, and delivery metrics are planned or under development; see [ROADMAP.md](ROADMAP.md). Optional OpenTelemetry tracing is implemented (see [Tracing](#tracing)). Delivery is at least once, not exactly once.
 
 ## API
+
+The [OpenAPI snapshot](docs/api/openapi.json) lists the routes and schemas exposed
+by FastAPI. Run `python scripts/export_openapi.py --check` to compare it with the
+current app without starting the server or connecting to a database. See the
+[contract update instructions](CONTRIBUTING.md#openapi-contract) for API changes.
 
 ### Submit an event
 
@@ -98,6 +104,18 @@ Example request:
   }
 }
 ```
+
+### Analytics summary
+
+`GET /v1/analytics/summary?range=24h` returns 24 hourly buckets. Use `7d` or
+`30d` for daily buckets. Each window includes the current UTC bucket and
+excludes the start of the next one. Events use creation time and attempts
+use start time.
+
+Latency ignores missing durations and treats negative durations as zero.
+The p95 is the sample at rank `ceil(0.95 × sample count)` in ascending order,
+without interpolation. The eight most frequent event types break ties by name.
+The five most recent failures break timestamp ties by descending event ID.
 
 ### Health check
 
@@ -193,7 +211,7 @@ Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_
 
 #### Replay an event (`POST /v1/events/{event_id}/replay`)
 
-Replay creates a **new** event with a new `id` and `request_id` using the original `event_type` and `payload`. It does **not** reuse the original `Idempotency-Key`.
+Replay creates a **new** event with a new `id` and `request_id` using the original `event_type` and `payload`. It does **not** reuse the original `Idempotency-Key`. Send an `Idempotency-Key` of its own to make the replay safe to retry.
 
 ```bash
 curl -i -X POST http://127.0.0.1:8001/v1/events/550e8400-e29b-41d4-a716-446655440000/replay
@@ -352,8 +370,9 @@ allowlisted and contains event identifiers only; event payloads, credentials,
 secrets, and destination URLs are not copied into the audit record. PostgreSQL
 blocks audit row updates and deletes.
 
-`POST /v1/events` accepts the optional `Idempotency-Key` header. Repeating a
-key returns the original event. Requests return `202 Accepted` when persisted
+`POST /v1/events` and `POST /v1/events/{event_id}/replay` accept the optional
+`Idempotency-Key` header. Repeating a key returns the event that it created
+first. The two endpoints keep their keys apart. Requests return `202 Accepted` when persisted
 and `200 OK` for a duplicate key. Responses include an `X-Request-ID` header.
 
 When `RELAYGRID_API_KEY` is set, `/v1` endpoints require the matching
@@ -368,6 +387,22 @@ system are not implemented. Configure browser origins with
 `RELAYGRID_CORS_ORIGINS` as a comma-separated list.
 Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
 (default 1 MiB).
+
+### Payload integrity
+
+Each accepted event stores `payload_sha256`, a SHA-256 of the payload written as canonical JSON (sorted keys, no extra spaces, UTF-8). Event responses include it with `integrity_verified`:
+
+| `integrity_verified` | Meaning |
+| --- | --- |
+| `true` | The stored payload matches its digest |
+| `false` | The stored payload was changed after it was accepted |
+| `null` | The event has no digest (stored before this was added) |
+
+Replaying an event whose payload no longer matches returns `500` with `{"detail": "payload_integrity_mismatch"}` and writes a `payload_integrity_mismatch` log with the event and request IDs, never the payload. No new event is created.
+
+The digest detects accidental changes, such as database corruption or a faulty migration. It is not a signature: someone who can edit the row can also edit the digest.
+
+Run `python -m app.db.migrate` when upgrading, to add the column.
 
 ### Response and error examples
 
@@ -418,8 +453,9 @@ response header and a body like:
 
 `Idempotency-Key` is optional. When you send one (1-255 letters, digits,
 `.`, `_`, `:` or `-`), repeating the request with the same key and an
-equivalent `event_type` and JSON `payload` (object key ordering is ignored)
-returns `200 OK` with the original event, including its original `id` and
+equivalent `event_type` and JSON `payload` (object key ordering is ignored,
+and numbers are compared by value: `100`, `100.0` and `1e2` are equal, and so
+are `0` and `-0.0`, while `true` and `1` are not) returns `200 OK` with the original event, including its original `id` and
 `request_id`. Reusing the same key with a different `event_type` or `payload`
 returns `409 Conflict` without modifying the stored event or echoing payload
 contents. A malformed key is rejected with `422` and:
@@ -529,6 +565,13 @@ new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
 `error.code = "not_found"` and `error.message = "Event not found"`.
 
+Without an `Idempotency-Key`, every call creates another event. With one,
+repeating the replay returns `200 OK` with the replay event that the first call
+created, even if the original event has been deleted since. Using the same key
+to replay a different event returns `409 Conflict`, and a malformed key `422`.
+Replay keys are separate from the keys of `POST /v1/events`, so the same value
+can be used once for each.
+
 ## Local development
 
 ### Prerequisites
@@ -570,6 +613,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `ALLOW_INSECURE_HTTP_DESTINATIONS` | `false` | boolean (`true`/`false`) | Allow `http://` outbound delivery targets (local dev only) |
 | `DELIVERY_ALLOWED_HOSTS` | empty | comma-separated `host`, `host:port`, IP, or CIDR | Explicit allowlist bypassing private-IP SSRF blocks |
 | `DELIVERY_TIMEOUT_SECONDS` | `10` | finite number `>= 0.1` | Worker HTTP timeout |
+| `WORKER_SHUTDOWN_GRACE_SECONDS` | `20` | finite number `>= DELIVERY_TIMEOUT_SECONDS` | Maximum in-flight delivery drain after shutdown is requested |
 | `DELIVERY_MAX_RESPONSE_BYTES` | `65536` | integer `>= 0` | Worker response drain cap (bytes) |
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
 | `MAX_DELIVERY_ATTEMPTS` | `5` | integer `>= 1` | Worker retry cap |
@@ -579,6 +623,9 @@ target. Destination registration and fan-out are not implemented yet.
 | `EVENT_RETENTION_INTERVAL_SECONDS` | `60` | finite number `>= 1` | Worker cleanup interval |
 | `WORKER_CONCURRENCY` | `4` | integer `>= 1` | Worker thread pool size |
 | `WORKER_POLL_INTERVAL` | `2` | finite number `>= 0.1` | Worker idle poll interval (seconds) |
+| `WORKER_HEALTH_HOST` | `0.0.0.0` | non-empty bind address | Worker health probe listener |
+| `WORKER_HEALTH_PORT` | `9001` | integer `1..65535` | Worker `/health` and `/ready` listener; must differ from metrics port |
+| `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | finite number `>= DELIVERY_TIMEOUT_SECONDS + WORKER_POLL_INTERVAL` | Maximum age of worker poll heartbeat |
 | `RETRY_BACKOFF_BASE_SECONDS` | `2` | finite number `>= 0.1` | Worker retry backoff base |
 | `RETRY_BACKOFF_MAX_SECONDS` | `300` | finite number `>= RETRY_BACKOFF_BASE_SECONDS` | Worker retry backoff cap |
 | `DB_POOL_SIZE` | `5` | integer `>= 1` | SQLAlchemy pool size |
@@ -586,7 +633,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `DB_POOL_RECYCLE_SECONDS` | `1800` | integer `>= 0` | SQLAlchemy connection recycle (seconds) |
 | `LOG_LEVEL` | `INFO` | `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET` | API and worker structured logs |
 
-All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
+All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `METRICS_ACCESS`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
 
 ### Terminal event retention
 
@@ -684,6 +731,29 @@ pytest
 ```
 
 The default test suite runs with SQLite. Tests marked `postgres` are skipped unless `TEST_DATABASE_URL` is set; see [CONTRIBUTING.md](CONTRIBUTING.md#tests) for PostgreSQL-backed checks.
+
+To check that the production Compose stack starts, delivers and survives a
+restart, run the smoke test. It needs Docker with Compose 2.24.4 or newer,
+`curl` and `python3`:
+
+```bash
+scripts/compose_smoke.sh
+```
+
+It runs under its own Compose project with throwaway secrets, so it does not
+touch a running local stack. It starts PostgreSQL, the API (which applies the
+migrations first), the worker and a local test destination from an empty
+volume, then:
+
+1. checks that every migration is applied and the API is ready;
+2. sends one event and waits until the destination receives it and the
+   attempt is recorded;
+3. stops and restarts the stack on the same volume, and checks that the event
+   and its attempts are unchanged.
+
+The project and its volume are removed afterwards, whether it passes or fails.
+On failure it prints each service's logs with the secrets masked. CI runs it in
+the `Compose smoke test` job of the Docker workflow.
 
 For frontend checks, from `frontend/`:
 
@@ -835,10 +905,11 @@ RelayGrid exposes Prometheus-compatible text metrics (`text/plain; version=0.0.4
 
 | Process | Default Local URL | Container Address | Configuration |
 |---|---|---|---|
-| API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`) |
+| API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`), `METRICS_ACCESS` (`public` by default; `api_key` requires the `X-API-Key` credential, `disabled` returns a non-revealing `404`) |
 | Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server), `QUEUE_METRICS_REFRESH_SECONDS` (`15` by default) |
+| Worker probes | `http://127.0.0.1:9001/health` and `/ready` | `http://worker:9001/health` and `/ready` | `WORKER_HEALTH_HOST`, `WORKER_HEALTH_PORT`, `WORKER_HEALTH_MAX_STALL_SECONDS`; available independently of Prometheus |
 
-Both `/metrics` endpoints are unauthenticated, including when `RELAYGRID_API_KEY` protects the API routes. Expose them only on trusted or internal networks; the Compose host bindings default to loopback, while the worker endpoint is also reachable by containers on the Compose network. Restrict access with network policy, firewall rules, or a private scrape network when deploying outside this local setup.
+By default both `/metrics` endpoints are unauthenticated, including when `RELAYGRID_API_KEY` protects the API routes. The API endpoint honors `METRICS_ACCESS`: `public` (default) serves anyone, `api_key` requires the `X-API-Key` credential, and `disabled` returns a non-revealing `404` — while `/health` and `/ready` stay public in every mode. The worker endpoint has no equivalent setting. Expose both only on trusted or internal networks (or scrape the API with its credential); the Compose host bindings default to loopback, while the worker endpoint is also reachable by containers on the Compose network. Restrict access with network policy, firewall rules, or a private scrape network when deploying outside this local setup.
 
 Example `prometheus.yml` scrape configuration:
 
@@ -859,7 +930,7 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | Metric | Type | Unit | Labels | Description |
 |---|---|---|---|---|
 | `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `error`) | Event ingestion requests by outcome |
-| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `not_found`) | Event replay requests by outcome |
+| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `not_found`) | Event replay requests by outcome |
 | `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
 | `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |
 | `relaygrid_worker_events_claimed_total` | Counter | events | `claim_type` (`fresh`, `reclaimed`) | Events claimed by the worker for delivery |

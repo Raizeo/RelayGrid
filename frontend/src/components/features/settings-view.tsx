@@ -3,12 +3,13 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, KeyRound, Moon, RefreshCw, ShieldAlert, Sun } from "lucide-react";
 import {
-  ApiError,
+  RelayGridApiError,
   checkHealth,
   checkReady,
   getApiBaseUrl,
   getSessionApiKey,
   getSystemInfo,
+  isAbortError,
   setApiBaseUrl,
   setSessionApiKey,
 } from "@/lib/api";
@@ -16,6 +17,7 @@ import { formatBytes } from "@/lib/format";
 import type { SystemInfo } from "@/lib/types";
 import { useApp } from "@/components/providers/app-provider";
 import {
+  ErrorBanner,
   InfoBanner,
   PageHeader,
   Panel,
@@ -28,13 +30,20 @@ export function SettingsView() {
   const [apiKeyInput, setApiKeyInput] = useState(() => getSessionApiKey());
   const [probeState, setProbeState] = useState<"idle" | "checking" | "ok" | "error">("idle");
   const [probeMessage, setProbeMessage] = useState("");
+  const [probeError, setProbeError] = useState<RelayGridApiError | null>(null);
   const [info, setInfo] = useState<SystemInfo | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     getSystemInfo(controller.signal)
-      .then((data) => setInfo(data))
-      .catch(() => setInfo(null));
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setInfo(data);
+      })
+      .catch((err: unknown) => {
+        if (isAbortError(err, controller.signal)) return;
+        setInfo(null);
+      });
     return () => controller.abort();
   }, [apiVersion]);
 
@@ -44,6 +53,7 @@ export function SettingsView() {
     setSessionApiKey(apiKeyInput);
     setProbeState("checking");
     setProbeMessage("Testing /health and /ready…");
+    setProbeError(null);
     try {
       const [health, ready] = await Promise.all([
         checkHealth(baseUrlInput),
@@ -55,7 +65,12 @@ export function SettingsView() {
       refreshApiConnection();
     } catch (err) {
       setProbeState("error");
-      setProbeMessage(err instanceof ApiError ? err.detail : "Could not reach RelayGrid API.");
+      setProbeMessage("");
+      setProbeError(
+        err instanceof RelayGridApiError
+          ? err
+          : new RelayGridApiError(0, "Could not reach RelayGrid API."),
+      );
       notify({ tone: "error", title: "Connection failed", description: "Check URL, CORS origins, and server status." });
       refreshApiConnection();
     }
@@ -128,6 +143,17 @@ export function SettingsView() {
               {probeState === "ok" && <StatusBadge status="ready" />}
               {probeState === "error" && <StatusBadge status="unavailable" />}
             </div>
+            {probeError && (
+              <div style={{ marginTop: 12 }}>
+                <ErrorBanner
+                  title="Connection failed"
+                  detail={probeError.detail}
+                  code={probeError.code}
+                  requestId={probeError.requestId}
+                  details={probeError.details}
+                />
+              </div>
+            )}
             {probeMessage && (
               <p
                 role="status"
@@ -136,7 +162,7 @@ export function SettingsView() {
                   marginTop: 10,
                   marginBottom: 0,
                   fontSize: 11.5,
-                  color: probeState === "error" ? "var(--danger)" : "var(--muted)",
+                  color: "var(--muted)",
                 }}
               >
                 {probeMessage}

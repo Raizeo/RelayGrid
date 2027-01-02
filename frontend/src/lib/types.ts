@@ -147,3 +147,18 @@ export interface HealthResponse {
 export interface ReadyResponse {
   status: string;
 }
+
+export interface ApiErrorDetail {
+  loc: Array<string | number>;
+  msg: string;
+  type: string;
+}
+
+export interface ApiErrorEnvelope {
+  error: {
+    code: string;
+    message: string;
+    request_id?: string;
+    details?: ApiErrorDetail[];
+  };
+}

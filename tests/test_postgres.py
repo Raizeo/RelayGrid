@@ -1,12 +1,17 @@
 """What SQLite cannot show: the migration, and two workers or requests at the same time."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import http.server
 from pathlib import Path
+import threading
 from threading import Barrier, Event as Signal
+from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
-from fastapi import Response
+from fastapi import HTTPException, Response
 from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -25,6 +30,12 @@ from app.receiver import schema_api
 from app.worker import main as worker
 
 pytestmark = pytest.mark.postgres
+
+MIGRATIONS = [
+    "0001_durable_delivery.sql",
+    "0002_trace_context.sql",
+    "0005_replay_idempotency.sql",
+]
 
 # The table from before attempts, leases and idempotency keys existed.
 ORIGINAL_EVENTS = """
@@ -139,8 +150,10 @@ def test_migration_can_run_again(postgres, migrate):
     with postgres() as db:
         assert set(db.scalars(select(Event.id))) == ids
         versions = db.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
+
         
         assert versions == migration_versions()
+
 
 def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
     first = tmp_path / "0001_durable_delivery.sql"
@@ -211,7 +224,7 @@ def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres
             {"id": uuid4()},
         )
 
-    assert migrate() == ["0003_delivery_error_codes.sql"]
+    assert migrate() == []
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
         assert versions == migration_versions()
@@ -409,8 +422,6 @@ def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
 
 
 def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(postgres):
-    from fastapi import HTTPException
-
     both_looked = Barrier(2)
     event.listen(postgres, "before_commit", lambda _session: both_looked.wait(10))
     bodies = [
@@ -507,6 +518,228 @@ def test_claim_events_uses_postgres_clock_not_skewed_python_clock(postgres, monk
         assert db.get(Event, event_id).status == "processing"
 
 
+def test_retry_matches_what_jsonb_returns(postgres):
+    """JSONB returns -0.0 as 0.0 and 1e16 as an integer."""
+
+    def post(key, payload):
+        body = receiver.EventCreate(event_type="order.created", payload=payload)
+        request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
+        response = Response(status_code=202)
+        with postgres() as db:
+            try:
+                receiver.create_event(body, request, response, idempotency_key=key, db=db, _=None)
+            except HTTPException as exc:
+                return exc.status_code
+        return response.status_code
+
+    for key, raw in (
+        ("exponent", '{"amount": 1e2}'),
+        ("zero", '{"zero": -0.0}'),
+        ("large", '{"large": 1e16}'),
+        ("inexact", '{"large": 1e23}'),
+        ("flag", '{"flag": true}'),
+    ):
+        assert [post(key, json.loads(raw)) for _ in range(2)] == [202, 200], raw
+    assert post("flag", {"flag": 1}) == 409
+    assert post("exponent", {"amount": 100}) == 200
+
+
+def replay_at_once(postgres, event_ids, key):
+    """Replay with one key in two requests that both look before either commits."""
+    both_looked = Barrier(2)
+    event.listen(postgres, "before_commit", lambda _session: both_looked.wait(10))
+
+    def post(event_id):
+        response = Response(status_code=202)
+        request = Request({"type": "http", "method": "POST", "path": "/replay", "headers": []})
+        with postgres() as db:
+            try:
+                stored = receiver.replay_event(event_id, request, response, db, None, key)
+            except HTTPException as exc:
+                return exc.status_code, None
+        return response.status_code, stored.id
+
+    with ThreadPoolExecutor(2) as pool:
+        return list(pool.map(post, event_ids))
+
+
+def test_two_replays_with_one_key_store_one_event(postgres):
+    (event_id,) = add_events(postgres, 1)
+
+    (first_code, first), (second_code, second) = replay_at_once(postgres, [event_id] * 2, "replay-1")
+
+    assert sorted((first_code, second_code)) == [200, 202]
+    assert first == second != event_id
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 2
+
+
+def test_two_replays_of_different_events_with_one_key_conflict(postgres):
+    results = replay_at_once(postgres, add_events(postgres, 2), "replay-1")
+
+    assert sorted(code for code, _ in results) == [202, 409]
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 3
+
+
+def test_postgres_enforces_event_and_attempt_timestamp_invariants(postgres):
+    engine = postgres.kw["bind"]
+    now = datetime.now(timezone.utc)
+
+    # All valid Event states are accepted via raw SQL.
+    valid_events = [
+        (uuid4(), "pending", None, None, None),
+        (uuid4(), "processing", now, None, None),
+        (uuid4(), "retry_scheduled", None, now + timedelta(seconds=10), None),
+        (uuid4(), "delivered", None, None, now),
+        (uuid4(), "failed", None, None, None),
+    ]
+    with engine.begin() as conn:
+        for eid, status, proc_at, next_at, deliv_at in valid_events:
+            conn.execute(
+                text(
+                    "INSERT INTO events (id, event_type, payload, status, processing_started_at, next_attempt_at, delivered_at) "
+                    "VALUES (:id, 'test.valid', '{}'::jsonb, :status, :proc_at, :next_at, :deliv_at)"
+                ),
+                {"id": eid, "status": status, "proc_at": proc_at, "next_at": next_at, "deliv_at": deliv_at},
+            )
+
+    # Invalid raw SQL Event updates are rejected by PostgreSQL.
+    pending_id = valid_events[0][0]
+    with pytest.raises(IntegrityError):
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE events SET status = 'processing' WHERE id = :id"),
+                {"id": pending_id},
+            )
+
+    # All valid DeliveryAttempt states are accepted via raw SQL.
+    valid_attempts = [
+        (1, "processing", now, None, None),
+        (2, "retry_scheduled", now, now + timedelta(seconds=1), now + timedelta(seconds=10)),
+        (3, "delivered", now, now + timedelta(seconds=1), None),
+        (4, "failed", now, now + timedelta(seconds=1), None),
+        (5, "interrupted", now, now + timedelta(seconds=1), None),
+    ]
+    with engine.begin() as conn:
+        for num, status, started_at, completed_at, next_retry_at in valid_attempts:
+            conn.execute(
+                text(
+                    "INSERT INTO delivery_attempts "
+                    "(id, event_id, attempt_number, status, started_at, completed_at, next_retry_at) "
+                    "VALUES (:id, :eid, :num, :status, :started_at, :completed_at, :next_retry_at)"
+                ),
+                {
+                    "id": uuid4(),
+                    "eid": pending_id,
+                    "num": num,
+                    "status": status,
+                    "started_at": started_at,
+                    "completed_at": completed_at,
+                    "next_retry_at": next_retry_at,
+                },
+            )
+
+
+def _prepare_pre_0005_schema(postgres_url, migrate, tmp_path):
+    """Apply migrations 0001..0004 without 0005, returning the full migrations dir."""
+    migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
+    pre_dir = tmp_path / "pre_0005"
+    pre_dir.mkdir()
+    for path in sorted(migrations_dir.glob("*.sql")):
+        if not path.name.startswith("0005_"):
+            (pre_dir / path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    migrate(migration_dir=pre_dir)
+    return migrations_dir
+
+
+def test_migration_0005_succeeds_with_consistent_existing_records(postgres_url, migrate, tmp_path):
+    migrations_dir = _prepare_pre_0005_schema(postgres_url, migrate, tmp_path)
+    engine = create_engine(postgres_url)
+    now = datetime.now(timezone.utc)
+    try:
+        with engine.begin() as conn:
+            event_id = uuid4()
+            conn.execute(
+                text(
+                    "INSERT INTO events (id, event_type, payload, status, delivered_at) "
+                    "VALUES (:id, 'test.ok', '{}'::jsonb, 'delivered', :now)"
+                ),
+                {"id": event_id, "now": now},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO delivery_attempts "
+                    "(id, event_id, attempt_number, status, started_at, completed_at) "
+                    "VALUES (:id, :eid, 1, 'delivered', :started, :completed)"
+                ),
+                {"id": uuid4(), "eid": event_id, "started": now, "completed": now + timedelta(seconds=1)},
+            )
+
+        assert migrate(migration_dir=migrations_dir) == [
+            "0005_payload_digest.sql",
+            "0005_replay_idempotency.sql",
+            "0005_timestamp_invariants.sql",
+        ]
+        with engine.connect() as conn:
+            constraints = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT conname FROM pg_constraint "
+                        "WHERE connamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())"
+                    )
+                ).all()
+            }
+            assert "ck_events_timestamp_invariants" in constraints
+            assert "ck_delivery_attempts_timestamp_invariants" in constraints
+    finally:
+        engine.dispose()
+
+
+def test_migration_0005_fails_actionably_on_inconsistent_existing_records(postgres_url, migrate, tmp_path):
+    import psycopg
+
+    migrations_dir = _prepare_pre_0005_schema(postgres_url, migrate, tmp_path)
+    engine = create_engine(postgres_url)
+    now = datetime.now(timezone.utc)
+    bad_event_id = uuid4()
+    bad_attempt_id = uuid4()
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO events (id, event_type, payload, status, processing_started_at) "
+                    "VALUES (:id, 'test.bad', '{}'::jsonb, 'processing', NULL)"
+                ),
+                {"id": bad_event_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO delivery_attempts "
+                    "(id, event_id, attempt_number, status, started_at, completed_at) "
+                    "VALUES (:id, :eid, 1, 'delivered', :started, NULL)"
+                ),
+                {"id": bad_attempt_id, "eid": bad_event_id, "started": now},
+            )
+
+        with pytest.raises(psycopg.errors.CheckViolation) as exc_info:
+            migrate(migration_dir=migrations_dir)
+
+        message = str(exc_info.value)
+        assert "0005_timestamp_invariants.sql" in message
+        assert "1 invalid events row(s)" in message
+        assert str(bad_event_id) in message
+        assert "1 invalid delivery_attempts row(s)" in message
+        assert str(bad_attempt_id) in message
+
+        with engine.connect() as conn:
+            versions = conn.execute(text("SELECT version FROM schema_migrations")).scalars().all()
+            assert "0005_timestamp_invariants.sql" not in versions
+    finally:
+        engine.dispose()
+
+
 def test_concurrent_schema_versions_and_activations(postgres):
     def create(n):
         with postgres() as db:
@@ -523,7 +756,6 @@ def test_concurrent_schema_versions_and_activations(postgres):
     }
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert sorted(pool.map(create, range(16))) == list(range(1, 17))
-        # Each version twice, so that two writers also race to activate the same one.
         list(pool.map(activate, [*range(1, 17), *range(1, 17)]))
 
     with postgres() as db:
@@ -565,8 +797,8 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     migrate(migration_dir=tmp_path)
     engine = create_engine(postgres_url)
     insert = text(
-        "INSERT INTO events (id, event_type, payload, status, attempts, created_at) "
-        "VALUES (gen_random_uuid(), 'old.event', '{}', 'delivered', 1, now())"
+        "INSERT INTO events (id, event_type, payload, status, attempts, created_at, delivered_at) "
+        "VALUES (gen_random_uuid(), 'old.event', '{}', 'delivered', 1, now(), now())"
     )
     with engine.begin() as connection:
         connection.execute(insert)
@@ -579,3 +811,135 @@ def test_migration_adds_the_registry_to_a_database_with_events(
         ).one()
     engine.dispose()
     assert tuple(row) == (None, None)
+
+
+def test_duplicate_delivery_crash_window_against_real_destination(postgres, monkeypatch):
+    """Reproduce the at-least-once crash window against a real local HTTP destination."""
+    received = []
+    received_lock = threading.Lock()
+
+    class DestinationHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length)
+            with received_lock:
+                received.append(
+                    SimpleNamespace(
+                        path=self.path,
+                        idempotency_key=self.headers.get("Idempotency-Key"),
+                        body=json.loads(raw_body.decode("utf-8")),
+                    )
+                )
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DestinationHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    monkeypatch.setattr(worker, "DELIVERY_URL", f"http://127.0.0.1:{port}/webhooks/destination")
+    monkeypatch.setattr(worker, "ALLOW_INSECURE_HTTP_DESTINATIONS", True)
+    monkeypatch.setattr(worker, "DELIVERY_ALLOWED_HOSTS", (f"127.0.0.1:{port}",))
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 5)
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+
+    crash_armed = True
+
+    def fail_outcome_commit(_session):
+        if crash_armed:
+            raise RuntimeError("simulated worker crash before outcome commit")
+
+    try:
+        first_now = datetime.now(timezone.utc)
+        with postgres() as db:
+            db_event = Event(event_type="order.created", payload={"id": "ord_crash_1"})
+            db.add(db_event)
+            db.commit()
+            event_id = db_event.id
+
+        claimed = worker.claim_events(now=first_now)
+        assert len(claimed) == 1
+        claimed_event_id, first_attempt_id = claimed[0]
+        assert claimed_event_id == event_id
+
+        # Accept and record the first HTTP delivery, then crash before committing the outcome.
+        event.listen(postgres, "before_commit", fail_outcome_commit)
+        with pytest.raises(RuntimeError, match="simulated worker crash"):
+            worker.deliver_event(event_id, first_attempt_id)
+        crash_armed = False
+        event.remove(postgres, "before_commit", fail_outcome_commit)
+
+        with received_lock:
+            assert len(received) == 1
+        with postgres() as db:
+            stored_event = db.get(Event, event_id)
+            first_attempt = db.get(DeliveryAttempt, first_attempt_id)
+            assert stored_event.status == "processing"
+            assert stored_event.attempts == 1
+            assert stored_event.delivered_at is None
+            assert first_attempt.status == "processing"
+
+        # Expire the processing lease and reclaim with a second worker.
+        reclaim_now = first_now + timedelta(seconds=worker.PROCESSING_LEASE + 1)
+        reclaimed = worker.claim_events(now=reclaim_now)
+        assert len(reclaimed) == 1
+        reclaimed_event_id, second_attempt_id = reclaimed[0]
+        assert reclaimed_event_id == event_id
+        assert second_attempt_id != first_attempt_id
+
+        worker.deliver_event(event_id, second_attempt_id)
+
+        # A stale completion from the interrupted first attempt must not overwrite the newer attempt.
+        stale_transport = httpx.MockTransport(lambda _request: httpx.Response(500))
+        with httpx.Client(transport=stale_transport) as stale_client:
+            stale_outcome = worker.send_and_record(
+                {"id": str(event_id), "event_type": "order.created", "payload": {"id": "ord_crash_1"}},
+                event_id,
+                first_attempt_id,
+                client=stale_client,
+            )
+        assert stale_outcome is None
+
+        with received_lock:
+            assert len(received) == 2
+            first_req, second_req = received
+
+        assert first_req.path == "/webhooks/destination"
+        assert second_req.path == "/webhooks/destination"
+        assert first_req.body["id"] == str(event_id)
+        assert second_req.body["id"] == str(event_id)
+        assert first_req.body == second_req.body
+        assert first_req.idempotency_key == str(event_id)
+        assert second_req.idempotency_key == str(event_id)
+
+        with postgres() as db:
+            stored_event = db.get(Event, event_id)
+            attempts = db.scalars(
+                select(DeliveryAttempt)
+                .where(DeliveryAttempt.event_id == event_id)
+                .order_by(DeliveryAttempt.attempt_number)
+            ).all()
+            assert stored_event.status == "delivered"
+            assert stored_event.attempts == 2
+            assert stored_event.delivered_at is not None
+            assert stored_event.processing_started_at is None
+            assert stored_event.last_error is None
+            assert [(a.attempt_number, a.status) for a in attempts] == [
+                (1, "interrupted"),
+                (2, "delivered"),
+            ]
+            assert attempts[0].completed_at is not None
+            assert "lease expired" in (attempts[0].error or "").lower()
+            assert attempts[1].response_status == 204
+            assert attempts[1].completed_at is not None
+    finally:
+        if event.contains(postgres, "before_commit", fail_outcome_commit):
+            event.remove(postgres, "before_commit", fail_outcome_commit)
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
+        assert not server_thread.is_alive()

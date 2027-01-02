@@ -3,6 +3,7 @@
 import { useState, type ReactNode } from "react";
 import { AlertCircle, Check, Copy, Info, Search } from "lucide-react";
 import { copyToClipboard } from "@/lib/format";
+import type { ApiErrorDetail } from "@/lib/types";
 
 export function PageHeader({
   eyebrow,
@@ -98,10 +99,16 @@ export function StatusBadge({ status }: { status: string }) {
 export function ErrorBanner({
   title = "Request failed",
   detail,
+  code,
+  requestId,
+  details,
   action,
 }: {
   title?: string;
   detail: string;
+  code?: string;
+  requestId?: string;
+  details?: ApiErrorDetail[];
   action?: ReactNode;
 }) {
   return (
@@ -110,6 +117,29 @@ export function ErrorBanner({
       <div style={{ flex: 1, minWidth: 0 }}>
         <strong>{title}</strong>
         <span>{detail}</span>
+        {details && details.length > 0 && (
+          <ul className="banner-details">
+            {details.map((item, index) => (
+              <li key={`${item.type}-${item.loc.join(".")}-${index}`}>
+                {item.loc.length > 0 && <code className="banner-detail-loc">{item.loc.join(".")}: </code>}
+                <span>{item.msg}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {(code || requestId) && (
+          <div className="banner-meta">
+            {code && <code className="banner-code">{code}</code>}
+            {requestId && (
+              <span className="banner-request-id">
+                <span>
+                  Request ID: <code className="mono">{requestId}</code>
+                </span>
+                <CopyButton value={requestId} label="Copy" ariaLabel="Copy request ID" />
+              </span>
+            )}
+          </div>
+        )}
       </div>
       {action}
     </div>

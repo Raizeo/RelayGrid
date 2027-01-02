@@ -49,6 +49,7 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
 | `ENABLE_TEST_WEBHOOK` | `false` | Disables dev sink route `POST /webhooks/test` (`404`) |
 | `RELAYGRID_CORS_ORIGINS` | `https://relaygrid-frontend.vercel.app` | Exact HTTPS origins only (comma-separated); never `*` |
 | `METRICS_ENABLED` | `true` | Restrict `/metrics` at network/proxy layer; do not expose publicly |
+| `METRICS_ACCESS` | `public` | API `/metrics` policy: `public`, `api_key` (requires `RELAYGRID_API_KEY`; unauthenticated scrapes get a non-revealing `404`), or `disabled` (always `404`). `/health` and `/ready` stay public in every mode |
 
 ### Background Worker (`relaygrid-worker`)
 
@@ -57,8 +58,12 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
 | `DATABASE_URL` | Same PG16 instance as API | Uses PostgreSQL clock & `SKIP LOCKED` |
 | `DELIVERY_URL` | Real HTTPS webhook endpoint | Required |
 | `PROCESSING_LEASE_SECONDS` | `60` | Must exceed `DELIVERY_TIMEOUT_SECONDS + 1` |
-| `WORKER_STOP_GRACE_PERIOD` | `30s` | Must exceed `DELIVERY_TIMEOUT_SECONDS` |
+| `WORKER_SHUTDOWN_GRACE_SECONDS` | `20` | Must be at least `DELIVERY_TIMEOUT_SECONDS` |
+| `WORKER_STOP_GRACE_PERIOD` | `30s` | Must exceed the worker shutdown drain grace |
 | `WORKER_METRICS_PORT` | `0` (Render) or `9000` (internal) | Avoid exposing worker port publicly |
+| `WORKER_HEALTH_HOST` | `0.0.0.0` | Bind probes to the worker's private network interface |
+| `WORKER_HEALTH_PORT` | `9001` | Keep private; must differ from the worker metrics port |
+| `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | Must allow at least the delivery timeout plus polling interval |
 
 ### Frontend (Vercel Project Settings)
 
@@ -77,6 +82,37 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
    - `/ready` verifies the required schema tables/columns exist and gates traffic routing.
    - Both endpoints stay unauthenticated for load-balancer probes.
 3. **Worker process:** Runs as a **separate** container/service from the API (`python -m app.worker.main`). Never run background workers inside Uvicorn worker processes.
+
+## Operator Commands
+
+`python -m app.ops` reads the queue straight from the database, for when the API is down, overloaded or out of reach. It needs the same environment as the worker, so the easiest place to run it is a worker container:
+
+```bash
+docker compose exec worker python -m app.ops queue-summary
+docker compose exec worker python -m app.ops expired-leases --limit 20
+docker compose exec worker python -m app.ops release-expired-leases
+docker compose exec worker python -m app.ops release-expired-leases --apply
+```
+
+| Command | What it does |
+| --- | --- |
+| `queue-summary` | Counts events by status, due events and expired leases. Shows the age of the oldest due event, the most common error codes of the last 24 hours (`--window-hours`), the latest migration and the ones that are missing |
+| `expired-leases` | Lists events that are still `processing` after `PROCESSING_LEASE_SECONDS`, the longest expired first |
+| `release-expired-leases` | Shows what would happen to those events. With `--apply`, it does it |
+
+- Workers take over expired leases by themselves. Release them by hand only if no worker is running, or to see what would happen.
+- A released event goes back to `retry_scheduled` and is due at once. One that has used all of its attempts becomes `failed`. The open attempt is marked `interrupted`, as it is when a worker takes over.
+- A worker that is slow but still alive may already have delivered the event, so the receiver can get it twice. That is the same with a worker that takes over.
+- Only `--apply` writes. The other commands run in a read-only transaction on PostgreSQL. Events that a worker has locked are skipped.
+- `--limit` is how many events one run lists or releases (50, at most 1000). `expired_leases` is always the full count.
+- `--format json` is for scripts. Payloads, error texts, secrets and database addresses are never printed.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Done |
+| `1` | Settings are missing or wrong, or the database could not be used |
+| `2` | Wrong arguments |
+| `3` | There is an expired lease, and `--fail-on-expired` was given to `queue-summary` or `expired-leases` |
 
 ## Post-Deployment Verification Checklist
 
@@ -136,5 +172,5 @@ The repository cannot provision external accounts or secrets autonomously. To co
    - **Render:** Connect the repo in Render → *New Blueprint* → select `render.yaml` → approve billing/plan → supply `DELIVERY_URL` → copy the generated `relaygrid-api` HTTPS URL and `RELAYGRID_API_KEY`.
    - **VPS:** Provision a Linux host with Docker + Caddy/Nginx TLS, copy `infrastructure/production/.env.production.example` to `.env.production`, fill in secrets and `DELIVERY_URL`, and run `docker compose -f infrastructure/production/docker-compose.prod.yml --env-file infrastructure/production/.env.production up -d --build`.
 2. **Configure Vercel:** Set `NEXT_PUBLIC_RELAYGRID_API_URL` to the real HTTPS API URL under *Project → Settings → Environment Variables → Production*, then trigger a redeploy.
-3. **Restrict `/metrics` & rotate secrets:** Block public access to `/metrics` at your ingress/firewall and store `RELAYGRID_API_KEY` in a password manager.
+3. **Restrict `/metrics` & rotate secrets:** Block public access to `/metrics` at your ingress/firewall — or set `METRICS_ACCESS=api_key`/`disabled` on the API service so unauthenticated requests receive a non-revealing `404` (validate with `METRICS_ACCESS=... ./scripts/verify_production.sh`) — and store `RELAYGRID_API_KEY` in a password manager.
 4. **Long-term auth hardening:** Prioritize issue `#40` (server-side Next.js proxy boundary) so operators do not paste `RELAYGRID_API_KEY` into the browser console.

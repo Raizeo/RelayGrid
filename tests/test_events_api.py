@@ -193,7 +193,18 @@ def test_database_unique_key_rolls_back_duplicate_transaction(database):
         assert db.scalar(select(func.count()).select_from(Event)) == 0
 
 
-@pytest.mark.parametrize("query", ["limit=0", "limit=201", "offset=-1", "status=not_a_status", f"event_type={'a' * 256}"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "limit=0",
+        "limit=201",
+        "offset=-1",
+        "status=not_a_status",
+        f"event_type={'a' * 256}",
+        "created_after=2026-01-01T00:00:00",
+        "created_after=2026-02-01T00:00:00Z&created_before=2026-01-01T00:00:00Z",
+    ],
+)
 def test_list_events_validates_query_parameters(client, query):
     response = client.get(f"/v1/events?{query}", headers={"X-Request-ID": "bad-query"})
     assert response.status_code == 422
@@ -362,3 +373,168 @@ def test_test_webhook_route_is_gated_by_env_flag(client, monkeypatch):
     enabled = client.post("/webhooks/test", json={"hello": "world"})
     assert enabled.status_code == 200
     assert enabled.json()["received"] is True
+
+
+def post_raw(client, key, payload):
+    """Send the payload exactly as written, because json= would rewrite the numbers."""
+    return client.post(
+        "/v1/events",
+        headers={"Content-Type": "application/json", "Idempotency-Key": key},
+        content=f'{{"event_type":"order.created","payload":{payload}}}',
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "retry"),
+    [
+        ('{"n":1e2}', '{"n":1e2}'),
+        ('{"n":1e2}', '{"n":100}'),
+        ('{"n":100.0}', '{"n":100}'),
+        ('{"n":-0.0}', '{"n":-0.0}'),
+        ('{"n":-0.0}', '{"n":0}'),
+        ('{"n":1e16}', '{"n":1e16}'),
+        ('{"n":1e23}', '{"n":1e23}'),
+        ('{"a":{"x":1,"y":[-0.0,1e2]},"b":true}', '{"b":true,"a":{"y":[-0.0,1e2],"x":1}}'),
+    ],
+)
+def test_retry_with_equal_numbers_returns_the_original_event(client, first, retry):
+    created = post_raw(client, "numbers", first)
+    repeated = post_raw(client, "numbers", retry)
+
+    assert (created.status_code, repeated.status_code) == (202, 200)
+    assert repeated.json()["id"] == created.json()["id"]
+
+
+@pytest.mark.parametrize(
+    ("first", "retry"),
+    [
+        ('{"n":true}', '{"n":1}'),
+        ('{"n":false}', '{"n":0}'),
+        ('{"n":[1,2]}', '{"n":[2,1]}'),
+        ('{"n":100}', '{"n":100.5}'),
+    ],
+)
+def test_retry_with_a_different_value_is_a_conflict(client, first, retry):
+    assert post_raw(client, "numbers", first).status_code == 202
+    conflict = post_raw(client, "numbers", retry)
+
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "conflict"
+    assert conflict.json()["error"]["message"] == "Idempotency key already used with a different event payload"
+
+
+def logged(caplog, message):
+    return [record for record in caplog.records if record.getMessage() == message]
+
+
+def test_duplicate_and_conflict_logs_have_ids_but_no_key_or_payload(client, caplog):
+    def post(payload, request_id):
+        return client.post(
+            "/v1/events",
+            headers={"Idempotency-Key": "secret-key", "X-Request-ID": request_id},
+            json={"event_type": "order.created", "payload": payload},
+        )
+
+    with caplog.at_level("INFO", logger="relaygrid.api"):
+        event_id = post({"card": "secret-one"}, "req-1").json()["id"]
+        assert post({"card": "secret-one"}, "req-2").status_code == 200
+        assert post({"card": "secret-two"}, "req-3").status_code == 409
+
+    (duplicate,) = logged(caplog, "event_duplicate")
+    (conflict,) = logged(caplog, "event_idempotency_conflict")
+    assert duplicate.fields == {"event_id": event_id, "request_id": "req-2"}
+    assert conflict.fields == {"event_id": event_id, "request_id": "req-3"}
+    formatter = receiver.JsonFormatter()
+    assert "secret" not in "".join(formatter.format(record) for record in (duplicate, conflict))
+
+
+def create(client, payload, **headers):
+    response = client.post(
+        "/v1/events", headers=headers, json={"event_type": "order.created", "payload": payload}
+    )
+    assert response.status_code == 202
+    return response.json()["id"]
+
+
+def replay(client, event_id, key=None):
+    headers = {} if key is None else {"Idempotency-Key": key}
+    return client.post(f"/v1/events/{event_id}/replay", headers=headers)
+
+
+def test_replay_with_a_key_creates_one_event(client, caplog):
+    event_id = create(client, {"n": 1})
+    with caplog.at_level("INFO", logger="relaygrid.api"):
+        first = replay(client, event_id, "secret-key")
+        second = replay(client, event_id, "secret-key")
+
+    assert (first.status_code, second.status_code) == (202, 200)
+    assert first.json()["id"] == second.json()["id"] != event_id
+    assert client.get("/v1/events").json()["total"] == 2
+    (duplicate,) = logged(caplog, "event_duplicate")
+    assert duplicate.fields["event_id"] == first.json()["id"]
+    assert "secret-key" not in receiver.JsonFormatter().format(duplicate)
+
+
+def test_replay_key_of_another_event_is_a_conflict(client, caplog):
+    # The same content, so only the id of the source event tells them apart.
+    first_id, second_id = create(client, {"card": "secret"}), create(client, {"card": "secret"})
+    replayed = replay(client, first_id, "secret-key")
+    with caplog.at_level("INFO", logger="relaygrid.api"):
+        conflict = replay(client, second_id, "secret-key")
+
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "conflict"
+    assert conflict.json()["error"]["message"] == "Idempotency key already used to replay a different event"
+    assert client.get("/v1/events").json()["total"] == 3
+    (record,) = logged(caplog, "event_idempotency_conflict")
+    assert record.fields["event_id"] == replayed.json()["id"]
+    assert "secret" not in receiver.JsonFormatter().format(record)
+
+
+def test_replay_keys_and_ingestion_keys_are_separate(client):
+    event_id = create(client, {"n": 1}, **{"Idempotency-Key": "shared"})
+
+    replayed = replay(client, event_id, "shared")
+    assert replayed.status_code == 202
+    assert replayed.json()["id"] != event_id
+
+    # And the other way round: a key that a replay used first.
+    assert replay(client, event_id, "replay-first").status_code == 202
+    assert create(client, {"n": 2}, **{"Idempotency-Key": "replay-first"}) != event_id
+
+
+@pytest.mark.parametrize("key", ["", "bad key", "a" * 256])
+def test_replay_rejects_a_malformed_key(client, key):
+    event_id = create(client, {"n": 1})
+    response = replay(client, event_id, key)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+    assert response.json()["error"]["message"] == "Invalid Idempotency-Key"
+    assert client.get("/v1/events").json()["total"] == 1
+
+
+def test_replay_accepts_the_longest_key(client):
+    event_id = create(client, {"n": 1})
+    assert replay(client, event_id, "a" * 255).status_code == 202
+    assert replay(client, event_id, "a" * 255).status_code == 200
+
+
+def test_replay_without_a_key_creates_an_event_each_time(client):
+    event_id = create(client, {"n": 1})
+    responses = [replay(client, event_id) for _ in range(2)]
+
+    assert [response.status_code for response in responses] == [202, 202]
+    assert len({event_id, *(response.json()["id"] for response in responses)}) == 3
+
+
+def test_replay_retry_works_after_the_source_event_was_deleted(client, database):
+    event_id = create(client, {"n": 1})
+    replay_id = replay(client, event_id, "retry").json()["id"]
+    with database() as db:
+        db.delete(db.get(Event, UUID(event_id)))
+        db.commit()
+
+    retried = replay(client, event_id, "retry")
+    assert (retried.status_code, retried.json()["id"]) == (200, replay_id)
+    assert replay(client, event_id, "new").status_code == 404

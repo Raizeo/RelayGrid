@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
 import { Plus, RefreshCw, Search, X } from "lucide-react";
-import { ApiError, listEvents } from "@/lib/api";
+import { RelayGridApiError, isAbortError, listEvents } from "@/lib/api";
 import { formatRelative, formatUtc, shortId } from "@/lib/format";
 import type { ApiEvent, EventSort } from "@/lib/types";
 import { useApp } from "@/components/providers/app-provider";
@@ -20,27 +21,63 @@ const PAGE_SIZE = 25;
 
 export function EventsView() {
   const { setSendEventOpen, apiVersion } = useApp();
-  const [searchInput, setSearchInput] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [status, setStatus] = useState("all");
-  const [eventType, setEventType] = useState("");
-  const [sort, setSort] = useState<EventSort>("newest");
-  const [dateRange, setDateRange] = useState<"all" | "1h" | "24h" | "7d">("all");
-  const [offset, setOffset] = useState(0);
+  const router = useRouter();
+  const params = useSearchParams();
+  const query = params.get("q") ?? "";
+  const debouncedQuery = query.length <= 255 && !query.includes("\0") ? query : "";
+  const rawStatus = params.get("status") ?? "";
+  const status = ["delivered", "pending", "processing", "retry_scheduled", "failed"].includes(rawStatus)
+    ? rawStatus : "all";
+  const rawSort = params.get("sort");
+  const sort: EventSort = rawSort === "oldest" || rawSort === "attempts_desc" ? rawSort : "newest";
+  const range = params.get("range");
+  const dateRange = range === "1h" || range === "24h" || range === "7d" ? range : "all";
+  const rawOffset = params.get("offset") ?? "";
+  const offset = /^[0-9]+$/.test(rawOffset) && Number(rawOffset) <= 2147483647 ? Number(rawOffset) : 0;
+  const [draft, setDraft] = useState<string | null>(null);
+  const [previousQuery, setPreviousQuery] = useState(debouncedQuery);
+  if (previousQuery !== debouncedQuery) {
+    setPreviousQuery(debouncedQuery);
+    setDraft(null);
+  }
+  const searchInput = draft ?? debouncedQuery;
+
+  const replaceFilters = useCallback((changes: Partial<Record<"q" | "status" | "range" | "sort" | "offset", string>>) => {
+    const values = { q: debouncedQuery, status, range: dateRange, sort, offset: "0", ...changes };
+    const next = new URLSearchParams();
+    if (values.q) next.set("q", values.q);
+    if (values.status !== "all") next.set("status", values.status);
+    if (values.range !== "all") next.set("range", values.range);
+    if (values.sort !== "newest") next.set("sort", values.sort);
+    if (values.offset !== "0") next.set("offset", values.offset);
+    router.replace(next.size ? `/events?${next}` : "/events", { scroll: false });
+  }, [router, debouncedQuery, status, dateRange, sort]);
+
+  const setOffset = (value: number) => replaceFilters({ offset: String(value) });
   const [items, setItems] = useState<ApiEvent[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<RelayGridApiError | null>(null);
   const [reload, setReload] = useState(0);
   const [selected, setSelected] = useState<ApiEvent | null>(null);
 
   useEffect(() => {
+    if (draft === null || draft === debouncedQuery) return;
+    const source = window.location.href;
     const timer = window.setTimeout(() => {
-      setDebouncedQuery(searchInput);
-      setOffset(0);
+      if (window.location.href === source) replaceFilters({ q: draft });
     }, 250);
-    return () => window.clearTimeout(timer);
-  }, [searchInput]);
+    function cancelSearch() {
+      window.clearTimeout(timer);
+      setDraft(null);
+    }
+    // Cancel before the App Router processes history navigation.
+    window.addEventListener("popstate", cancelSearch, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("popstate", cancelSearch, true);
+    };
+  }, [draft, debouncedQuery, replaceFilters]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -55,7 +92,6 @@ export function EventsView() {
         limit: PAGE_SIZE,
         offset,
         status: status === "all" ? undefined : status,
-        eventType: eventType.trim() || undefined,
         q: debouncedQuery.trim() || undefined,
         createdAfter,
         sort,
@@ -66,34 +102,32 @@ export function EventsView() {
         if (controller.signal.aborted) return;
         setItems(page.items);
         setTotal(page.total);
-        setError("");
+        setError(null);
       })
       .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setError(err instanceof ApiError ? err.detail : "Could not load events.");
+        if (isAbortError(err, controller.signal)) return;
+        setError(
+          err instanceof RelayGridApiError
+            ? err
+            : new RelayGridApiError(0, "Could not load events."),
+        );
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => controller.abort();
-  }, [offset, status, eventType, debouncedQuery, dateRange, sort, reload, apiVersion]);
+  }, [offset, status, debouncedQuery, dateRange, sort, reload, apiVersion]);
 
   const hasFilters =
     searchInput.trim() !== "" ||
     status !== "all" ||
-    eventType.trim() !== "" ||
     dateRange !== "all" ||
     sort !== "newest";
 
   const resetFilters = () => {
-    setSearchInput("");
-    setDebouncedQuery("");
-    setStatus("all");
-    setEventType("");
-    setDateRange("all");
-    setSort("newest");
-    setOffset(0);
+    setDraft(null);
+    router.replace("/events", { scroll: false });
   };
 
   return (
@@ -138,7 +172,8 @@ export function EventsView() {
               aria-label="Search events by type, ID, or request ID"
               placeholder="Search event type, ID, or request ID…"
               value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              maxLength={255}
+              onChange={(e) => setDraft(e.target.value)}
             />
           </div>
 
@@ -147,8 +182,7 @@ export function EventsView() {
             aria-label="Filter by status"
             value={status}
             onChange={(e) => {
-              setStatus(e.target.value);
-              setOffset(0);
+              replaceFilters({ status: e.target.value });
             }}
           >
             <option value="all">All statuses</option>
@@ -164,8 +198,7 @@ export function EventsView() {
             aria-label="Filter by time range"
             value={dateRange}
             onChange={(e) => {
-              setDateRange(e.target.value as "all" | "1h" | "24h" | "7d");
-              setOffset(0);
+              replaceFilters({ range: e.target.value });
             }}
           >
             <option value="all">All time</option>
@@ -179,8 +212,7 @@ export function EventsView() {
             aria-label="Sort events"
             value={sort}
             onChange={(e) => {
-              setSort(e.target.value as EventSort);
-              setOffset(0);
+              replaceFilters({ sort: e.target.value });
             }}
           >
             <option value="newest">Newest first</option>
@@ -191,7 +223,12 @@ export function EventsView() {
 
         {error && (
           <div style={{ padding: 16 }}>
-            <ErrorBanner detail={error} />
+            <ErrorBanner
+              detail={error.detail}
+              code={error.code}
+              requestId={error.requestId}
+              details={error.details}
+            />
           </div>
         )}
 

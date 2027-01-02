@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
-import { ApiError, listAttempts, replayEvent } from "@/lib/api";
+import { RelayGridApiError, isAbortError, listAttempts, replayEvent } from "@/lib/api";
 import { formatDuration, formatRelative, formatUtc } from "@/lib/format";
 import type { ApiAttempt, ApiEvent } from "@/lib/types";
 import { useApp } from "@/components/providers/app-provider";
@@ -21,7 +21,7 @@ export function EventDrawer({
   const { notify } = useApp();
   const [attempts, setAttempts] = useState<ApiAttempt[]>([]);
   const [loadingAttempts, setLoadingAttempts] = useState(true);
-  const [attemptError, setAttemptError] = useState("");
+  const [attemptError, setAttemptError] = useState<RelayGridApiError | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [replaying, setReplaying] = useState(false);
 
@@ -39,11 +39,15 @@ export function EventDrawer({
       .then((rows) => {
         if (controller.signal.aborted) return;
         setAttempts(rows);
-        setAttemptError("");
+        setAttemptError(null);
       })
       .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setAttemptError(err instanceof ApiError ? err.detail : "Could not load delivery attempts.");
+        if (isAbortError(err, controller.signal)) return;
+        setAttemptError(
+          err instanceof RelayGridApiError
+            ? err
+            : new RelayGridApiError(0, "Could not load delivery attempts."),
+        );
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingAttempts(false);
@@ -64,10 +68,16 @@ export function EventDrawer({
       onReplayed?.(created);
       onClose();
     } catch (err) {
+      const description =
+        err instanceof RelayGridApiError
+          ? err.requestId
+            ? `${err.detail} (Request ID: ${err.requestId})`
+            : err.detail
+          : "Unable to replay event.";
       notify({
         tone: "error",
         title: "Replay failed",
-        description: err instanceof ApiError ? err.detail : "Unable to replay event.",
+        description,
       });
     } finally {
       setReplaying(false);
@@ -167,7 +177,14 @@ export function EventDrawer({
                   {loadingAttempts ? "Loading…" : `${attempts.length} recorded`}
                 </span>
               </div>
-              {attemptError && <ErrorBanner detail={attemptError} />}
+              {attemptError && (
+                <ErrorBanner
+                  detail={attemptError.detail}
+                  code={attemptError.code}
+                  requestId={attemptError.requestId}
+                  details={attemptError.details}
+                />
+              )}
               {!loadingAttempts && !attemptError && attempts.length === 0 && (
                 <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)" }}>
                   No delivery attempts recorded yet. Waiting for a worker to claim this event.
