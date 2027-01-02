@@ -11,7 +11,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, make_url
 
 from app.delivery.network_policy import AllowlistEntry, NetworkPolicyError
 
@@ -25,6 +25,12 @@ class SettingsError(ValueError):
     """Raised when required configuration is missing or a setting fails validation."""
 
 
+def _redact_database_url(url: str) -> str:
+    try:
+        return make_url(url).render_as_string(hide_password=True)
+    except Exception:
+        return "***"
+
 @dataclass(frozen=True)
 class DatabaseSettings:
     """Database connection and SQLAlchemy pool settings."""
@@ -34,12 +40,23 @@ class DatabaseSettings:
     max_overflow: int = 10
     pool_recycle_seconds: int = 1800
 
+    def __repr__(self) -> str:
+        safe_url = _redact_database_url(self.url)
+        return (
+            f"DatabaseSettings(url={safe_url!r}, pool_size={self.pool_size!r}, "
+            f"max_overflow={self.max_overflow!r}, "
+            f"pool_recycle_seconds={self.pool_recycle_seconds!r})"
+        )
+
+
+
 
 @dataclass(frozen=True)
 class ApiSettings:
     """HTTP API receiver settings."""
 
-    api_key: str | None = None
+    # repr=False keeps the API key out of logged or printed settings.
+    api_key: str | None = field(default=None, repr=False)
     metrics_access: Literal["public", "api_key", "disabled"] = "public"
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
@@ -204,7 +221,38 @@ def _parse_cors_origins(
 ) -> tuple[str, ...]:
     raw = env.get(name)
     source = default if raw is None else raw
-    return tuple(origin.strip() for origin in source.split(",") if origin.strip())
+    origins: list[str] = []
+    for item in source.split(","):
+        origin = item.strip()
+        if not origin:
+            continue
+        if origin == "*":
+            raise SettingsError(f"{name} must not contain wildcard '*' origin")
+        parsed = urlsplit(origin)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"} or not parsed.hostname:
+            raise SettingsError(f"{name} contains an invalid origin: {origin!r}")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise SettingsError(f"{name} origin must not contain credentials")
+        if parsed.path:
+            raise SettingsError(
+                f"{name} origin must not include a path or trailing slash: {origin!r}"
+            )
+        if parsed.query or parsed.fragment or "?" in origin or "#" in origin:
+            raise SettingsError(
+                f"{name} origin must not include query parameters or fragments: {origin!r}"
+            )
+        try:
+            port = parsed.port
+        except ValueError:
+            raise SettingsError(f"{name} contains an invalid port: {origin!r}") from None
+        hostname = parsed.hostname.lower()
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        netloc = f"{host}:{port}" if port is not None else host
+        origins.append(f"{scheme}://{netloc}")
+    if not origins:
+        raise SettingsError(f"{name} must contain at least one valid origin")
+    return tuple(origins)
 
 
 def _parse_allowed_hosts(
