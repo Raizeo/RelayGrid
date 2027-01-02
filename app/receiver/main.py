@@ -23,6 +23,12 @@ from sqlalchemy.orm import Session
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode
+from app.delivery.ordering import (
+    DEFAULT_DESTINATION_KEY,
+    ORDERING_FAILURE_POLICY,
+    destination_key_for_url,
+    validate_ordering_key,
+)
 from app.db.database import get_db
 from app.db.models import AuditLog, DeliveryAttempt, Event
 from app.integrity import payload_sha256, verify_payload
@@ -253,6 +259,15 @@ class EventCreate(BaseModel):
     payload: dict[str, Any]
     schema_id: str | None = Field(default=None, pattern=SCHEMA_ID_PATTERN)
     schema_version: int | None = Field(default=None, ge=1, le=MAX_VERSION)
+    ordering_key: str | None = None
+
+    @field_validator("ordering_key")
+    @classmethod
+    def check_ordering_key(cls, value: str | None) -> str | None:
+        try:
+            return validate_ordering_key(value)
+        except ValueError as exc:
+            raise PydanticCustomError("invalid_ordering_key", str(exc)) from None
 
     @model_validator(mode="after")
     def version_needs_schema(self):
@@ -304,6 +319,28 @@ class EventResponse(BaseModel):
     payload_sha256: str | None = None
     # None for events stored without a digest.
     integrity_verified: bool | None = None
+    destination_key: str = DEFAULT_DESTINATION_KEY
+    ordering_key: str | None = None
+    ordering_seq: int | None = None
+    ordering_released_at: datetime | None = None
+
+
+class OrderingGroupSummary(BaseModel):
+    """Metadata-only ordering group summary (never includes event payload)."""
+
+    destination_key: str
+    ordering_key: str
+    policy: str = ORDERING_FAILURE_POLICY
+    head_event_id: UUID | None
+    head_status: str | None
+    head_ordering_seq: int | None
+    head_created_at: datetime | None
+    blocked_by_failure: bool
+    pending_count: int
+    active_count: int
+    retry_scheduled_count: int
+    failed_count: int
+    delivered_count: int
 
 
 def event_response(event: Event) -> EventResponse:
@@ -379,7 +416,16 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
         and existing.schema_id == event_data.schema_id
         # A retry that names no version keeps the one the event was accepted with.
         and event_data.schema_version in (None, existing.schema_version)
+        and existing.ordering_key == event_data.ordering_key
     )
+
+
+def _next_ordering_seq(db: Session) -> int:
+    """Allocate a monotonically increasing ordering sequence number."""
+    if db.get_bind().dialect.name == "postgresql":
+        return int(db.execute(text("SELECT nextval('events_ordering_seq')")).scalar_one())
+    current_max = db.scalar(select(func.max(Event.ordering_seq)))
+    return int(current_max or 0) + 1
 
 
 def make_audit_log(
@@ -542,6 +588,8 @@ def create_event(
         schema_version = validate_against_schema(
             db, event_data.schema_id, event_data.schema_version, event_data.payload
         )
+    destination_key = destination_key_for_url(get_settings().worker.delivery_url)
+    ordering_seq = _next_ordering_seq(db) if event_data.ordering_key is not None else None
     event = Event(
         schema_id=event_data.schema_id,
         schema_version=schema_version,
@@ -550,6 +598,9 @@ def create_event(
         idempotency_key=idempotency_key,
         request_id=request_id,
         payload_sha256=payload_sha256(event_data.payload),
+        destination_key=destination_key,
+        ordering_key=event_data.ordering_key,
+        ordering_seq=ordering_seq,
     )
     try:
         save_event(db, event)
@@ -774,6 +825,125 @@ def list_events(
         has_more=has_more,
         next_cursor=next_cursor,
     )
+
+
+@app.get(
+    "/v1/events/ordering-groups",
+    response_model=list[OrderingGroupSummary],
+    responses={401: {"model": ErrorEnvelope}},
+)
+def list_ordering_groups(
+    ordering_key: str | None = Query(default=None),
+    destination_key: str | None = Query(default=None),
+    blocked_only: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_api_key),
+):
+    """Inspect ordered delivery groups without exposing event payloads."""
+    query = (
+        select(
+            Event.id,
+            Event.destination_key,
+            Event.ordering_key,
+            Event.ordering_seq,
+            Event.created_at,
+            Event.status,
+            Event.ordering_released_at,
+        )
+        .where(Event.ordering_key.is_not(None))
+        .order_by(
+            Event.destination_key,
+            Event.ordering_key,
+            func.coalesce(Event.ordering_seq, 0),
+            Event.created_at,
+            Event.id,
+        )
+    )
+    if ordering_key is not None:
+        query = query.where(Event.ordering_key == ordering_key)
+    if destination_key is not None:
+        query = query.where(Event.destination_key == destination_key)
+
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in db.execute(query).all():
+        key = (row.destination_key, row.ordering_key)
+        entry = groups.setdefault(
+            key,
+            {
+                "destination_key": row.destination_key,
+                "ordering_key": row.ordering_key,
+                "head_event_id": None,
+                "head_status": None,
+                "head_ordering_seq": None,
+                "head_created_at": None,
+                "blocked_by_failure": False,
+                "pending_count": 0,
+                "active_count": 0,
+                "retry_scheduled_count": 0,
+                "failed_count": 0,
+                "delivered_count": 0,
+            },
+        )
+        if row.status == "pending":
+            entry["pending_count"] += 1
+        elif row.status == "processing":
+            entry["active_count"] += 1
+        elif row.status == "retry_scheduled":
+            entry["retry_scheduled_count"] += 1
+        elif row.status == "failed":
+            entry["failed_count"] += 1
+        elif row.status == "delivered":
+            entry["delivered_count"] += 1
+
+        is_blocker = row.status in ("pending", "processing", "retry_scheduled") or (
+            row.status == "failed" and row.ordering_released_at is None
+        )
+        if entry["head_event_id"] is None and is_blocker:
+            entry["head_event_id"] = row.id
+            entry["head_status"] = row.status
+            entry["head_ordering_seq"] = row.ordering_seq
+            entry["head_created_at"] = row.created_at
+            entry["blocked_by_failure"] = row.status == "failed"
+
+    summaries = [
+        OrderingGroupSummary(**entry)
+        for entry in groups.values()
+        if not blocked_only or entry["blocked_by_failure"]
+    ]
+    return summaries[:limit]
+
+
+@app.post(
+    "/v1/events/{event_id}/release-ordering-block",
+    response_model=EventResponse,
+    responses={
+        401: {"model": ErrorEnvelope},
+        404: {"model": ErrorEnvelope},
+        409: {"model": ErrorEnvelope},
+    },
+)
+def release_ordering_block(
+    event_id: UUID,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_api_key),
+):
+    """Explicitly release a failed head-of-line event so later ordered events may run."""
+    event = db.get(Event, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    if event.ordering_key is None:
+        raise HTTPException(status_code=409, detail="Event does not have an ordering key")
+    if event.status != "failed":
+        raise HTTPException(
+            status_code=409,
+            detail="Only failed ordered events can have their head-of-line block released",
+        )
+    if event.ordering_released_at is None:
+        event.ordering_released_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(event)
+    return event_response(event)
 
 
 @app.get(

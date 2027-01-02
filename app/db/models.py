@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -42,6 +43,16 @@ class Event(Base):
             ["event_schema_versions.schema_id", "event_schema_versions.version"],
             name="fk_events_schema_version",
         ),
+        Index(
+            "ix_events_ordering_group",
+            "destination_key",
+            "ordering_key",
+            "ordering_seq",
+            "created_at",
+            "id",
+            postgresql_where=text("ordering_key IS NOT NULL"),
+            sqlite_where=text("ordering_key IS NOT NULL"),
+        ),
     )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -65,6 +76,12 @@ class Event(Base):
     payload_sha256 = mapped_column(String(64), nullable=True)
     schema_id = mapped_column(String(255), nullable=True)
     schema_version = mapped_column(Integer, nullable=True)
+    destination_key = mapped_column(
+        String(255), nullable=False, default="default", server_default="default"
+    )
+    ordering_key = mapped_column(String(128), nullable=True)
+    ordering_seq = mapped_column(BigInteger, nullable=True)
+    ordering_released_at = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class EventSchemaVersion(Base):
