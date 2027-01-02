@@ -186,7 +186,7 @@ Use a Conventional Commit prefix such as `feat:`, `fix:`, `docs:`, `test:`,
 - **Python:** follow the existing FastAPI and SQLAlchemy patterns, use clear types and names, and keep `ruff check app tests` clean.
 - **TypeScript and React:** follow the existing Next.js structure and types; keep `npm run lint`, `npx tsc --noEmit`, and the production build clean.
 - **API design:** preserve existing contracts where possible, validate inputs, use consistent response and error shapes, and document new endpoints or parameters.
-- **Database changes:** add migrations for schema changes, make them safe for existing data, and test upgrade behaviour. Do not rely on recreating a developer database.
+- **Database changes:** add migrations for schema changes, make them safe for existing data, and test upgrade behaviour. Do not rely on recreating a developer database. See [migrations/README.md](migrations/README.md) for the naming convention and grandfathered `0005_*` sequence order.
 - **Errors and logging:** return useful errors without exposing internals. Logs should help diagnose failures but must not include API keys, secrets, or sensitive payload data.
 - **Security:** validate untrusted input, protect credentials, and consider SSRF when accepting or changing webhook destinations.
 - **Testing:** add deterministic tests for new behaviour and regressions. Avoid external network dependencies in unit tests.
