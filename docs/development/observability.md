@@ -25,8 +25,22 @@ A sample scrape config lives at [infrastructure/prometheus/prometheus.yml](../..
 - **Queue depth:** `relaygrid_queue_events` by `status` (`pending`, `retry_scheduled`, `processing`, `failed`).
 - **Oldest due work:** `relaygrid_queue_oldest_due_age_seconds` by scheduled status. A value of `0` means that status has no due event.
 - **Expired leases:** `relaygrid_expired_leases_count` (processing rows older than `PROCESSING_LEASE_SECONDS`).
+- **Database pool pressure:** `relaygrid_db_pool_connections{service,state}` reports `checked_out` and active `overflow` connections for the `api` and `worker` pools. Compare checked-out connections with `DB_POOL_SIZE`; sustained overflow means the base pool is saturated.
+- **Pool wait and timeouts:** use `histogram_quantile(0.95, sum by (le, service) (rate(relaygrid_db_pool_checkout_wait_seconds_bucket[5m])))` for p95 acquisition time and `rate(relaygrid_db_pool_checkout_timeouts_total[5m])` for timed out acquisitions. Checkout wait includes creating a new DB connection when the pool has spare capacity.
 
 Queue gauges are refreshed by each worker at most once every `QUEUE_METRICS_REFRESH_SECONDS` (default `15`). Scrapes read cached gauges and do not query PostgreSQL. Each worker replica reports its own view of the shared database; when scraping multiple replicas, use `max()` across replicas for these cluster-wide values rather than `sum()`. If a refresh fails, the worker logs the error class and retains its last successful values.
+
+### Database Pool Saturation Runbook
+
+Each API and worker process owns a separate SQLAlchemy pool. `DB_POOL_SIZE` is the number of persistent connections per process and `DB_MAX_OVERFLOW` is its temporary headroom; maximum connections per process are `DB_POOL_SIZE + DB_MAX_OVERFLOW`. Check every API and worker replica, then compare the combined configured maximum with PostgreSQL's connection budget, including administration and migration connections.
+
+1. Check `relaygrid_db_pool_connections{state="checked_out"}` against `DB_POOL_SIZE`, and inspect `state="overflow"`. Repeated overflow at the configured maximum indicates pool saturation.
+2. Compare p95 pool checkout wait with API latency and worker delivery latency. Rising wait with low database query latency can point to too few connections or long-lived sessions; rising query latency points toward database load or slow queries.
+3. Check `rate(relaygrid_db_pool_checkout_timeouts_total[5m])`. Any sustained nonzero rate means requests or worker jobs are failing to acquire a connection before the pool timeout.
+4. Inspect PostgreSQL active sessions, lock waits, and slow queries. Reduce `WORKER_CONCURRENCY` or request concurrency while investigating if application demand is exceeding the database budget.
+5. Increase `DB_POOL_SIZE` or `DB_MAX_OVERFLOW` only after calculating the total across all replicas and confirming PostgreSQL has capacity. Increasing per-process limits without checking that total can exhaust the server's connection limit.
+
+Pool metrics are emitted by SQLAlchemy pool events and a timed pool acquisition hook; labels are restricted to the configured `api`/`worker` service and the `checked_out`/`overflow` state. No DSN, username, or request data is recorded.
 
 ## Distributed Tracing (OpenTelemetry + Jaeger)
 

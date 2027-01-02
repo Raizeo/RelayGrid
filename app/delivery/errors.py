@@ -5,12 +5,12 @@ from __future__ import annotations
 import socket
 import ssl
 from collections.abc import Iterator
-from enum import StrEnum
+from enum import Enum
 
 import httpx
 
 
-class DeliveryErrorCode(StrEnum):
+class DeliveryErrorCode(str, Enum):
     HTTP_3XX_REDIRECT = "http_3xx_redirect"
     HTTP_408_TIMEOUT = "http_408_timeout"
     HTTP_425_TOO_EARLY = "http_425_too_early"

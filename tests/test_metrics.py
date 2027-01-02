@@ -130,6 +130,9 @@ def test_metrics_endpoint_exposes_prometheus_text_and_respects_toggle(client, mo
     assert response.headers["content-type"].startswith("text/plain")
     assert "# HELP relaygrid_events_ingested_total" in response.text
     assert "# TYPE relaygrid_delivery_attempts_total counter" in response.text
+    assert "# TYPE relaygrid_db_pool_connections gauge" in response.text
+    assert "# TYPE relaygrid_db_pool_checkout_wait_seconds histogram" in response.text
+    assert "# TYPE relaygrid_db_pool_checkout_timeouts_total counter" in response.text
     assert "# HELP relaygrid_worker_delivery_errors_total" in response.text
     assert "relaygrid_worker_poll_errors_total" not in response.text
 
@@ -142,7 +145,8 @@ def test_metrics_disabled_access_mode_returns_non_revealing_404(client, monkeypa
     monkeypatch.setenv("METRICS_ACCESS", "disabled")
     response = client.get("/metrics")
     assert response.status_code == 404
-    assert response.json() == {"detail": "Not Found"}
+    assert response.json()["error"]["code"] == "not_found"
+    assert response.json()["error"]["message"] == "Not Found"
     assert "relaygrid_" not in response.text
     assert client.get("/health").status_code == 200
 
@@ -159,7 +163,8 @@ def test_metrics_api_key_access_mode(client, monkeypatch):
     monkeypatch.setenv("RELAYGRID_API_KEY", "metrics-access-secret")
     denied = client.get("/metrics")
     assert denied.status_code == 404
-    assert denied.json() == {"detail": "Not Found"}
+    assert denied.json()["error"]["code"] == "not_found"
+    assert denied.json()["error"]["message"] == "Not Found"
     assert "relaygrid_" not in denied.text
 
     wrong = client.get("/metrics", headers={"X-API-Key": "wrong"})

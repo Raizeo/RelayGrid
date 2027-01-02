@@ -34,7 +34,7 @@ pytestmark = pytest.mark.postgres
 MIGRATIONS = [
     "0001_durable_delivery.sql",
     "0002_trace_context.sql",
-    "0005_replay_idempotency.sql",
+    "0007_replay_idempotency.sql",
 ]
 
 # The table from before attempts, leases and idempotency keys existed.
@@ -676,11 +676,7 @@ def test_migration_0005_succeeds_with_consistent_existing_records(postgres_url, 
                 {"id": uuid4(), "eid": event_id, "started": now, "completed": now + timedelta(seconds=1)},
             )
 
-        assert migrate(migration_dir=migrations_dir) == [
-            "0005_payload_digest.sql",
-            "0005_replay_idempotency.sql",
-            "0005_timestamp_invariants.sql",
-        ]
+        assert migrate(migration_dir=migrations_dir) == ["0005_timestamp_invariants.sql"]
         with engine.connect() as conn:
             constraints = {
                 row[0]
@@ -792,7 +788,7 @@ def test_migration_adds_the_registry_to_a_database_with_events(
 ):
     migration_dir = Path(__file__).resolve().parents[1] / "migrations"
     for path in migration_dir.glob("*.sql"):
-        if path.name < "0007":
+        if path.name < "0008":
             (tmp_path / path.name).write_text(path.read_text())
     migrate(migration_dir=tmp_path)
     engine = create_engine(postgres_url)
@@ -803,7 +799,7 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == ["0008_event_schema_registry.sql"]
 
     with engine.connect() as connection:
         row = connection.execute(

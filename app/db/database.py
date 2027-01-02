@@ -4,6 +4,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
+from app.db.pool_metrics import instrumented_pool_class
 from app.settings import get_settings
 
 _db_settings = get_settings().database
@@ -11,7 +12,9 @@ DATABASE_URL = _db_settings.url
 
 _engine_kwargs: dict[str, object] = {"pool_pre_ping": True}
 if make_url(DATABASE_URL).get_backend_name() != "sqlite":
+    service_role = os.getenv("RELAYGRID_SERVICE_ROLE", "api")
     _engine_kwargs.update(
+        poolclass=instrumented_pool_class(service_role),
         pool_size=_db_settings.pool_size,
         max_overflow=_db_settings.max_overflow,
         pool_recycle=_db_settings.pool_recycle_seconds,

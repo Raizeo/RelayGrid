@@ -90,6 +90,25 @@ EXPIRED_LEASES_COUNT = Gauge(
     "Current processing events whose worker lease has expired.",
 )
 
+DB_POOL_CONNECTIONS = Gauge(
+    "relaygrid_db_pool_connections",
+    "Current SQLAlchemy pool connections by bounded pool state.",
+    labelnames=("service", "state"),
+)
+
+DB_POOL_CHECKOUT_WAIT_SECONDS = Histogram(
+    "relaygrid_db_pool_checkout_wait_seconds",
+    "Time spent acquiring a SQLAlchemy pool connection, including connection creation.",
+    labelnames=("service",),
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
+)
+
+DB_POOL_CHECKOUT_TIMEOUTS_TOTAL = Counter(
+    "relaygrid_db_pool_checkout_timeouts_total",
+    "Number of timed out SQLAlchemy pool connection acquisitions.",
+    labelnames=("service",),
+)
+
 QUEUE_STATUSES = ("pending", "retry_scheduled", "processing", "failed")
 for _status in QUEUE_STATUSES:
     QUEUE_EVENTS.labels(status=_status)
