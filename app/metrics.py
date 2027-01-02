@@ -2,6 +2,7 @@ import os
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest
 
+from app.delivery.network_policy import DNS_LOOKUP_RESULTS
 from app.settings import parse_bool_str, parse_metrics_access
 
 
@@ -62,6 +63,14 @@ DELIVERY_DURATION_SECONDS = Histogram(
     labelnames=("outcome",),
     buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
 )
+
+DELIVERY_DNS_LOOKUPS_TOTAL = Counter(
+    "relaygrid_delivery_dns_lookups_total",
+    "Total number of DNS lookups for webhook deliveries by result.",
+    labelnames=("result",),
+)
+for _result in DNS_LOOKUP_RESULTS:
+    DELIVERY_DNS_LOOKUPS_TOTAL.labels(result=_result)
 
 EVENTS_EXHAUSTED_TOTAL = Counter(
     "relaygrid_events_exhausted_total",

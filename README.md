@@ -613,6 +613,9 @@ target. Destination registration and fan-out are not implemented yet.
 | `ALLOW_INSECURE_HTTP_DESTINATIONS` | `false` | boolean (`true`/`false`) | Allow `http://` outbound delivery targets (local dev only) |
 | `DELIVERY_ALLOWED_HOSTS` | empty | comma-separated `host`, `host:port`, IP, or CIDR | Explicit allowlist bypassing private-IP SSRF blocks |
 | `DELIVERY_TIMEOUT_SECONDS` | `10` | finite number `>= 0.1` | Worker HTTP timeout |
+| `DELIVERY_DNS_TIMEOUT_SECONDS` | `5`, or half of `DELIVERY_TIMEOUT_SECONDS` if that is less | finite number from `0.05` to `DELIVERY_TIMEOUT_SECONDS` | Limit for one DNS lookup; a timeout is retried as `dns_error` |
+| `DELIVERY_DNS_CACHE_TTL_SECONDS` | `0` | finite number from `0` to `60` | How long validated DNS answers are reused; `0` resolves for every connection |
+| `DELIVERY_DNS_CACHE_MAX_ENTRIES` | `256` | integer from `1` to `10000` | DNS cache size; the least recently used entry is dropped first |
 | `WORKER_SHUTDOWN_GRACE_SECONDS` | `20` | finite number `>= DELIVERY_TIMEOUT_SECONDS` | Maximum in-flight delivery drain after shutdown is requested |
 | `DELIVERY_MAX_RESPONSE_BYTES` | `65536` | integer `>= 0` | Worker response drain cap (bytes) |
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
@@ -931,6 +934,7 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |
 | `relaygrid_worker_events_claimed_total` | Counter | events | `claim_type` (`fresh`, `reclaimed`) | Events claimed by the worker for delivery |
 | `relaygrid_delivery_attempts_total` | Counter | attempts | `outcome` (`delivered`, `retry_scheduled`, `failed`, `interrupted`) | Delivery attempts by outcome |
+| `relaygrid_delivery_dns_lookups_total` | Counter | lookups | `result` (`hit`, `miss`, `timeout`, `error`, `blocked`) | DNS lookups for deliveries by result; `hit` is an answer from the cache |
 | `relaygrid_events_exhausted_total` | Counter | events | — | Events marked `failed` after exhausting delivery attempts during lease recovery |
 | `relaygrid_delivery_duration_seconds` | Histogram | seconds | `outcome` (`delivered`, `retry_scheduled`, `failed`) | Outbound webhook delivery latency |
 | `relaygrid_worker_delivery_errors_total` | Counter | errors | — | Unexpected exceptions raised by worker delivery tasks |

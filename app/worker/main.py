@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import (
+    DEFAULT_DNS_MAX_LOOKUPS,
     NetworkPolicy,
     NetworkPolicyError,
     SSRFBlockedError,
@@ -34,6 +35,7 @@ from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
+    DELIVERY_DNS_LOOKUPS_TOTAL,
     DELIVERY_DURATION_SECONDS,
     EVENTS_EXHAUSTED_TOTAL,
     EXPIRED_LEASES_COUNT,
@@ -63,6 +65,9 @@ WORKER_CONCURRENCY = _worker_settings.concurrency
 MAX_ATTEMPTS = _worker_settings.max_delivery_attempts
 POLL_INTERVAL = _worker_settings.poll_interval_seconds
 DELIVERY_TIMEOUT = _worker_settings.delivery_timeout_seconds
+DELIVERY_DNS_TIMEOUT = _worker_settings.delivery_dns_timeout_seconds
+DELIVERY_DNS_CACHE_TTL = _worker_settings.delivery_dns_cache_ttl_seconds
+DELIVERY_DNS_CACHE_MAX_ENTRIES = _worker_settings.delivery_dns_cache_max_entries
 DELIVERY_MAX_RESPONSE_BYTES = _worker_settings.delivery_max_response_bytes
 PROCESSING_LEASE = _worker_settings.processing_lease_seconds
 BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
@@ -410,10 +415,21 @@ def _drain_response(response: httpx.Response, max_bytes: int) -> None:
         return
 
 
+def record_dns_lookup(result: str) -> None:
+    if metrics_enabled():
+        DELIVERY_DNS_LOOKUPS_TOTAL.labels(result=result).inc()
+
+
 def build_network_policy() -> NetworkPolicy:
     return NetworkPolicy(
         allow_insecure_http=ALLOW_INSECURE_HTTP_DESTINATIONS,
         allowed_hosts=DELIVERY_ALLOWED_HOSTS,
+        dns_timeout=DELIVERY_DNS_TIMEOUT,
+        # Twice the delivery threads, so that a few hanging lookups do not stop the rest.
+        dns_max_lookups=max(DEFAULT_DNS_MAX_LOOKUPS, WORKER_CONCURRENCY * 2),
+        dns_cache_ttl=DELIVERY_DNS_CACHE_TTL,
+        dns_cache_max_entries=DELIVERY_DNS_CACHE_MAX_ENTRIES,
+        on_lookup=record_dns_lookup,
     )
 
 
