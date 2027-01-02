@@ -218,6 +218,29 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
     ):
         adopted.add("0007_event_schema_registry.sql")
 
+    if (
+        has_0001
+        and _table_exists(connection, "audit_checkpoints")
+        and all(
+            _column_exists(connection, "audit_checkpoints", column)
+            for column in (
+                "checkpoint_id",
+                "seq_start",
+                "seq_end",
+                "row_count",
+                "head_hash",
+                "prev_checkpoint_hash",
+                "manifest_hash",
+                "key_id",
+                "signature",
+                "created_at",
+                "recorded_at",
+            )
+        )
+        and "0009_audit_checkpoints.sql" in available
+    ):
+        adopted.add("0009_audit_checkpoints.sql")
+
     if adopted:
         with connection.transaction():
             for version in sorted(adopted):

@@ -114,6 +114,42 @@ docker compose exec worker python -m app.ops release-expired-leases --apply
 | `2` | Wrong arguments |
 | `3` | There is an expired lease, and `--fail-on-expired` was given to `queue-summary` or `expired-leases` |
 
+## External Ed25519 Audit Checkpoints
+
+To protect against full-database audit-log rewrites by a compromised DBA, periodically sign and export external Ed25519 checkpoints and store the resulting manifests in external WORM/append-only storage (S3 Object Lock, immutable backup bucket, or signed Git tags):
+
+1. **Key generation (out-of-band, never stored in PostgreSQL):**
+   ```bash
+   openssl genpkey -algorithm Ed25519 -out /etc/relaygrid/audit-signing-v1.pem
+   chmod 0600 /etc/relaygrid/audit-signing-v1.pem
+   openssl pkey -in /etc/relaygrid/audit-signing-v1.pem -pubout -out /etc/relaygrid/trusted-keys/v1.pem
+   ```
+   On POSIX systems, `audit_checkpoint sign` fails closed if the private key is group- or world-readable.
+2. **Sign and export a checkpoint manifest:**
+   ```bash
+   export AUDIT_CHECKPOINT_SIGNING_KEY_PATH=/etc/relaygrid/audit-signing-v1.pem
+   python -m app.db.audit_checkpoint sign --out /var/backups/audit/cp-0001.json --append-db
+   ```
+   Copy `/var/backups/audit/cp-0001.json` immediately to external WORM storage.
+3. **Key rotation (zero-downtime overlapping trust):**
+   - Generate `audit-signing-v2.pem` and place `v2.pem` alongside `v1.pem` in `/etc/relaygrid/trusted-keys/`.
+   - Each manifest records `key_id` (the SHA-256 fingerprint of the DER public key), so older manifests signed by `v1` and newer manifests signed by `v2` both verify while both public keys remain in the trusted keyring directory.
+4. **Offline & disaster-recovery verification:**
+   ```bash
+   # Offline cryptographic verification (signature, canonical JSON, key_id, linkage):
+   python -m app.db.audit_checkpoint verify \
+     --manifest /var/backups/audit/cp-0002.json \
+     --prev-manifest /var/backups/audit/cp-0001.json \
+     --trusted-keys /etc/relaygrid/trusted-keys/
+
+   # Online verification against live or restored PostgreSQL:
+   python -m app.db.audit_checkpoint verify \
+     --manifest /var/backups/audit/cp-0002.json \
+     --trusted-keys /etc/relaygrid/trusted-keys/ \
+     --check-db
+   ```
+   Exit codes: `0` valid, `1` operational/config error, `2` invalid arguments, `3` signature/format failure, `4` untrusted/missing `key_id`, `5` checkpoint-chain or database `head_hash` mismatch.
+
 ## Post-Deployment Verification Checklist
 
 Replace `<API_URL>` with your deployed HTTPS backend URL:

@@ -5,6 +5,7 @@ attrs==26.2.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
 click==8.5.1
+cryptography==46.0.3
 fastapi==0.168.5
 googleapis-common-protos==1.76.0
 greenlet==3.5.6
