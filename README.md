@@ -631,6 +631,10 @@ target. Destination registration and fan-out are not implemented yet.
 | `DB_POOL_SIZE` | `5` | integer `>= 1` | SQLAlchemy pool size |
 | `DB_MAX_OVERFLOW` | `10` | integer `>= 0` | SQLAlchemy pool overflow |
 | `DB_POOL_RECYCLE_SECONDS` | `1800` | integer `>= 0` | SQLAlchemy connection recycle (seconds) |
+| `DB_CONNECT_TIMEOUT_SECONDS` | `5` | integer `>= 1` | PostgreSQL connection timeout (seconds) |
+| `DB_STATEMENT_TIMEOUT_MS` | `30000` | integer `>= 0`; `0` disables | PostgreSQL `statement_timeout` (milliseconds) |
+| `DB_LOCK_TIMEOUT_MS` | `5000` | integer `>= 0`; `0` disables | PostgreSQL `lock_timeout` (milliseconds) |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `30000` | integer `>= 0`; `0` disables | PostgreSQL `idle_in_transaction_session_timeout` (milliseconds) |
 | `LOG_LEVEL` | `INFO` | `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET` | API and worker structured logs |
 
 All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `METRICS_ACCESS`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).

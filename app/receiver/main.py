@@ -8,6 +8,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import StrEnum
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
@@ -444,25 +445,88 @@ def health_check(db: Session = Depends(get_db)):
     return {"status": "healthy", "database": "connected"}
 
 
+REQUIRED_SCHEMA_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "events",
+        (
+            "id",
+            "event_type",
+            "payload",
+            "status",
+            "attempts",
+            "next_attempt_at",
+            "last_error",
+            "error_code",
+            "created_at",
+            "delivered_at",
+            "idempotency_key",
+            "request_id",
+            "processing_started_at",
+            "traceparent",
+            "replay_idempotency_key",
+            "replay_source_id",
+            "payload_sha256",
+            "schema_id",
+            "schema_version",
+        ),
+    ),
+    (
+        "delivery_attempts",
+        (
+            "id",
+            "event_id",
+            "attempt_number",
+            "status",
+            "started_at",
+            "completed_at",
+            "response_status",
+            "error",
+            "error_code",
+            "duration_ms",
+            "next_retry_at",
+        ),
+    ),
+    (
+        "audit_logs",
+        (
+            "id",
+            "occurred_at",
+            "action",
+            "resource_type",
+            "resource_id",
+            "actor_id",
+            "request_id",
+            "metadata",
+        ),
+    ),
+    (
+        "event_schema_versions",
+        ("schema_id", "version", "document", "created_at"),
+    ),
+    (
+        "event_schema_activations",
+        ("schema_id", "version", "sequence", "activated_at"),
+    ),
+)
+
+MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
+REQUIRED_POSTGRES_MIGRATIONS = frozenset(
+    path.name for path in MIGRATIONS_DIR.glob("*.sql")
+)
+
+
 @app.get("/ready", responses={503: {"model": ErrorEnvelope}})
 def readiness_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
-            db.execute(
-                text(
-                    "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
-                    "last_error, created_at, delivered_at, idempotency_key, request_id, "
-                    "processing_started_at, traceparent, replay_idempotency_key, "
-                    "replay_source_id, payload_sha256, schema_id, schema_version "
-                    "FROM events LIMIT 1"
+            for table, columns in REQUIRED_SCHEMA_COLUMNS:
+                db.execute(text(f"SELECT {', '.join(columns)} FROM {table} LIMIT 0"))
+            if db.get_bind().dialect.name == "postgresql":
+                applied = set(
+                    db.execute(text("SELECT version FROM schema_migrations")).scalars()
                 )
-            )
-            db.execute(
-                text(
-                    "SELECT id, event_id, attempt_number, status, started_at, completed_at, "
-                    "response_status, error, duration_ms, next_retry_at FROM delivery_attempts LIMIT 1"
-                )
-            )
+                if not REQUIRED_POSTGRES_MIGRATIONS.issubset(applied):
+                    raise HTTPException(status_code=503, detail="Database schema unavailable")
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail="Database schema unavailable") from None
     return {"status": "ready"}

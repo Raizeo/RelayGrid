@@ -65,6 +65,17 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
 | `WORKER_HEALTH_PORT` | `9001` | Keep private; must differ from the worker metrics port |
 | `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | Must allow at least the delivery timeout plus polling interval |
 
+### Database Timeout Settings (`relaygrid-api` and `relaygrid-worker`)
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `DB_CONNECT_TIMEOUT_SECONDS` | `5` | PostgreSQL connection timeout in seconds (`>= 1`) |
+| `DB_STATEMENT_TIMEOUT_MS` | `30000` | PostgreSQL `statement_timeout` in milliseconds (`>= 0`; `0` disables) |
+| `DB_LOCK_TIMEOUT_MS` | `5000` | PostgreSQL `lock_timeout` in milliseconds (`>= 0`; `0` disables) |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `30000` | PostgreSQL `idle_in_transaction_session_timeout` in milliseconds (`>= 0`; `0` disables); terminates sessions left idle inside an open transaction so they cannot hold row locks or block vacuum |
+
+Invalid, empty, or negative timeout values fail startup validation with a `SettingsError`. PostgreSQL `connect_args` merge these timeouts with any `options` supplied on `DATABASE_URL`; SQLite uses empty `connect_args`. SQLAlchemy pool acquisition timeout (`pool_timeout`) is separate and tracked in issue `#137`.
+
 ### Frontend (Vercel Project Settings)
 
 | Variable | Value | Scope |
