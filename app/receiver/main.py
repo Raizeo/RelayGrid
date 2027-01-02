@@ -1,17 +1,21 @@
 import base64
+import hashlib
 import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
@@ -22,9 +26,10 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import telemetry
+from app.auth import TenantPrincipal
 from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
-from app.db.models import AuditLog, DeliveryAttempt, Event
+from app.db.models import ApiCredential, AuditLog, DataJob, DeliveryAttempt, Event, LEGACY_TENANT_ID, Tenant
 from app.integrity import payload_sha256, verify_payload
 from app.json_equality import json_equal
 from app.metrics import (
@@ -214,8 +219,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Idempotency-Key", "X-API-Key", "X-Request-ID"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Content-Type", "Idempotency-Key", "X-API-Key", "X-Admin-Key", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
 )
 
@@ -223,13 +228,19 @@ app.add_middleware(
 EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
 
 
-class AuditAction(StrEnum):
+class AuditAction(str, Enum):
     EVENT_REPLAYED = "event.replayed"
     DESTINATION_CREATED = "destination.created"
     DESTINATION_UPDATED = "destination.updated"
     DESTINATION_DELETED = "destination.deleted"
     SECRET_ROTATED = "secret.rotated"
     API_KEY_REVOKED = "api_key.revoked"
+    DATA_EXPORT_REQUESTED = "data.export.requested"
+    DATA_EXPORT_COMPLETED = "data.export.completed"
+    DATA_EXPORT_FAILED = "data.export.failed"
+    DATA_DELETE_REQUESTED = "data.delete.requested"
+    DATA_DELETE_COMPLETED = "data.delete.completed"
+    DATA_DELETE_FAILED = "data.delete.failed"
 
 
 AUDIT_METADATA_ALLOWLIST = {
@@ -239,6 +250,12 @@ AUDIT_METADATA_ALLOWLIST = {
     AuditAction.DESTINATION_DELETED: frozenset(),
     AuditAction.SECRET_ROTATED: frozenset(),
     AuditAction.API_KEY_REVOKED: frozenset(),
+    AuditAction.DATA_EXPORT_REQUESTED: frozenset(),
+    AuditAction.DATA_EXPORT_COMPLETED: frozenset({"event_count", "attempt_count"}),
+    AuditAction.DATA_EXPORT_FAILED: frozenset({"failure_code"}),
+    AuditAction.DATA_DELETE_REQUESTED: frozenset(),
+    AuditAction.DATA_DELETE_COMPLETED: frozenset({"event_count", "attempt_count"}),
+    AuditAction.DATA_DELETE_FAILED: frozenset({"failure_code"}),
 }
 
 
@@ -354,18 +371,116 @@ class AttemptResponse(BaseModel):
     next_retry_at: datetime | None
 
 
-async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+class TenantCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=128)
+
+
+class TenantCredentialResponse(BaseModel):
+    tenant_id: UUID
+    tenant_name: str
+    credential_id: UUID
+    api_key: str
+    key_prefix: str
+    created_at: datetime
+
+
+class LegalHoldUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+class DataJobCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["export", "delete"]
+    confirm_delete: bool = False
+
+
+class DataJobResponse(BaseModel):
+    id: UUID
+    kind: Literal["export", "delete"]
+    status: Literal["pending", "processing", "completed", "failed", "expired"]
+    resources_processed: dict[str, int]
+    artifact_sha256: str | None
+    artifact_bytes: int | None
+    expires_at: datetime | None
+    failure_code: str | None
+    created_at: datetime
+    updated_at: datetime
+    artifact_url: str | None = None
+
+
+SCRYPT_N = 2**14
+SCRYPT_R = 8
+SCRYPT_P = 1
+
+
+def hash_api_key(raw_key: str) -> str:
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(
+        raw_key.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        dklen=32,
+    )
+    return f"scrypt${salt.hex()}${derived.hex()}"
+
+
+def verify_api_key(raw_key: str, stored_hash: str) -> bool:
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    salt = bytes.fromhex(parts[1])
+    expected = bytes.fromhex(parts[2])
+    actual = hashlib.scrypt(
+        raw_key.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        dklen=len(expected),
+    )
+    return hmac.compare_digest(actual, expected)
+
+
+async def require_api_key(
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> TenantPrincipal:
     expected = os.getenv("RELAYGRID_API_KEY")
-    if expected is not None and expected.strip():
-        if x_api_key is None or not hmac.compare_digest(
-            x_api_key.encode("utf-8"),
-            expected.encode("utf-8"),
-        ):
-            raise HTTPException(status_code=401, detail="Invalid or missing API key")
-        return
+    if x_api_key is not None and expected is not None and expected.strip() and hmac.compare_digest(
+        x_api_key.encode("utf-8"), expected.encode("utf-8")
+    ):
+        return TenantPrincipal(tenant_id=LEGACY_TENANT_ID, legacy=True)
+    if x_api_key is not None:
+        prefix = x_api_key[:12]
+        candidates = db.scalars(
+            select(ApiCredential).where(
+                ApiCredential.key_prefix == prefix,
+                ApiCredential.revoked_at.is_(None),
+            )
+        ).all()
+        for credential in candidates:
+            if verify_api_key(x_api_key, credential.key_hash):
+                return TenantPrincipal(tenant_id=credential.tenant_id, credential_id=credential.id)
     if auth_disabled() and expected in (None, ""):
-        return
+        return TenantPrincipal(tenant_id=LEGACY_TENANT_ID, legacy=True)
     raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+async def require_admin_key(x_admin_key: str | None = Header(default=None, alias="X-Admin-Key")) -> None:
+    expected = os.getenv("RELAYGRID_ADMIN_API_KEY")
+    if not expected or x_admin_key is None or not hmac.compare_digest(
+        x_admin_key.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing admin key")
+
+
+def principal_tenant_id(principal: TenantPrincipal | None) -> UUID:
+    """Use legacy tenant identity for direct unit-level endpoint calls."""
+    return principal.tenant_id if principal is not None else LEGACY_TENANT_ID
 
 
 def request_id_for(request: Request) -> str:
@@ -389,6 +504,7 @@ def make_audit_log(
     resource_id: str,
     request_id: str | None,
     metadata: dict[str, str] | None = None,
+    tenant_id: UUID = LEGACY_TENANT_ID,
 ) -> AuditLog:
     """Build an audit row after validating the action's safe metadata keys."""
     details = metadata or {}
@@ -408,6 +524,7 @@ def make_audit_log(
             raise ValueError("event replay audit metadata may contain only event IDs") from exc
     return AuditLog(
         action=action.value,
+        tenant_id=tenant_id,
         resource_type=resource_type,
         resource_id=resource_id,
         actor_id=None,
@@ -432,6 +549,183 @@ def save_event(
         db.commit()
         db.refresh(event)
         span.set_attribute("relaygrid.event.id", str(event.id))
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def data_job_response(job: DataJob) -> DataJobResponse:
+    artifact_url = f"/v1/data-jobs/{job.id}/artifact" if job.kind == "export" and job.status == "completed" else None
+    return DataJobResponse(
+        id=job.id,
+        kind=job.kind,
+        status=job.status,
+        resources_processed=job.resources_processed or {},
+        artifact_sha256=job.artifact_sha256,
+        artifact_bytes=job.artifact_bytes,
+        expires_at=job.expires_at,
+        failure_code=job.failure_code,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+        artifact_url=artifact_url,
+    )
+
+
+@app.post("/v1/admin/tenants", response_model=TenantCredentialResponse, status_code=201)
+def create_tenant(
+    body: TenantCreateRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_admin_key),
+):
+    tenant_id = uuid4()
+    tenant = Tenant(id=tenant_id, name=body.name)
+    raw_key = f"rgk_{secrets.token_urlsafe(32)}"
+    credential = ApiCredential(
+        tenant_id=tenant_id,
+        key_hash=hash_api_key(raw_key),
+        key_prefix=raw_key[:12],
+    )
+    db.add(tenant)
+    try:
+        db.flush()
+        db.add(credential)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Tenant name already exists") from None
+    return TenantCredentialResponse(
+        tenant_id=tenant.id,
+        tenant_name=tenant.name,
+        credential_id=credential.id,
+        api_key=raw_key,
+        key_prefix=credential.key_prefix,
+        created_at=credential.created_at,
+    )
+
+
+@app.put("/v1/admin/tenants/{tenant_id}/legal-hold", status_code=204)
+def update_tenant_legal_hold(
+    tenant_id: UUID,
+    body: LegalHoldUpdate,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_admin_key),
+):
+    tenant = db.get(Tenant, tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    tenant.legal_hold = body.enabled
+    db.commit()
+
+
+@app.post("/v1/admin/credentials/{credential_id}/revoke", status_code=204)
+def revoke_api_credential(
+    credential_id: UUID,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_admin_key),
+):
+    credential = db.get(ApiCredential, credential_id)
+    if credential is None:
+        raise HTTPException(status_code=404, detail="Credential not found")
+    if credential.revoked_at is None:
+        credential.revoked_at = datetime.now(timezone.utc)
+        db.add(
+            make_audit_log(
+                action=AuditAction.API_KEY_REVOKED,
+                resource_type="api_credential",
+                resource_id=str(credential.id),
+                request_id=None,
+                tenant_id=credential.tenant_id,
+            )
+        )
+        db.commit()
+
+
+@app.post("/v1/data-jobs", response_model=DataJobResponse, status_code=202)
+def create_data_job(
+    body: DataJobCreateRequest,
+    db: Session = Depends(get_db),
+    principal: TenantPrincipal = Depends(require_api_key),
+):
+    if body.kind == "delete" and not body.confirm_delete:
+        raise HTTPException(status_code=422, detail="confirm_delete must be true for deletion jobs")
+    tenant = db.get(Tenant, principal.tenant_id)
+    if tenant is None and principal.legacy:
+        tenant = Tenant(id=LEGACY_TENANT_ID, name="legacy")
+        db.add(tenant)
+        db.flush()
+    if tenant is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    if body.kind == "delete" and tenant.legal_hold:
+        raise HTTPException(status_code=409, detail="Tenant data is under legal hold")
+    active = db.scalar(
+        select(DataJob.id).where(
+            DataJob.tenant_id == principal.tenant_id,
+            DataJob.status.in_(("pending", "processing")),
+        )
+    )
+    if active is not None:
+        raise HTTPException(status_code=409, detail="A data job is already active for this tenant")
+    job = DataJob(id=uuid4(), tenant_id=principal.tenant_id, kind=body.kind, resources_processed={})
+    action = AuditAction.DATA_EXPORT_REQUESTED if body.kind == "export" else AuditAction.DATA_DELETE_REQUESTED
+    db.add(job)
+    db.add(
+        make_audit_log(
+            action=action,
+            resource_type="data_job",
+            resource_id=str(job.id),
+            request_id=None,
+            tenant_id=principal.tenant_id,
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A data job is already active for this tenant") from None
+    return data_job_response(job)
+
+
+@app.get("/v1/data-jobs/{job_id}", response_model=DataJobResponse)
+def get_data_job(
+    job_id: UUID,
+    db: Session = Depends(get_db),
+    principal: TenantPrincipal = Depends(require_api_key),
+):
+    job = db.scalar(select(DataJob).where(DataJob.id == job_id, DataJob.tenant_id == principal.tenant_id))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Data job not found")
+    if job.kind == "export" and job.status == "completed" and job.expires_at and _as_utc(job.expires_at) <= datetime.now(timezone.utc):
+        job.status = "expired"
+        db.commit()
+    return data_job_response(job)
+
+
+@app.get("/v1/data-jobs/{job_id}/artifact", response_class=FileResponse)
+def get_data_job_artifact(
+    job_id: UUID,
+    db: Session = Depends(get_db),
+    principal: TenantPrincipal = Depends(require_api_key),
+):
+    job = db.scalar(select(DataJob).where(DataJob.id == job_id, DataJob.tenant_id == principal.tenant_id))
+    if job is None or job.kind != "export":
+        raise HTTPException(status_code=404, detail="Data job not found")
+    if job.status != "completed" or job.expires_at is None:
+        raise HTTPException(status_code=409, detail="Export artifact is not available")
+    if _as_utc(job.expires_at) <= datetime.now(timezone.utc):
+        job.status = "expired"
+        db.commit()
+        raise HTTPException(status_code=410, detail="Export artifact has expired")
+    root = Path(os.getenv("DATA_EXPORT_DIRECTORY", "./data-exports")).resolve()
+    artifact = Path(job.artifact_path or "").resolve()
+    if not artifact.is_relative_to(root) or not artifact.is_file():
+        raise HTTPException(status_code=410, detail="Export artifact is not available")
+    return FileResponse(
+        artifact,
+        media_type="application/x-ndjson",
+        filename=f"relaygrid-export-{job.id}.ndjson",
+        headers={"ETag": f'"sha256-{job.artifact_sha256}"'},
+    )
 
 
 @app.get("/health", responses={503: {"model": ErrorEnvelope}})
@@ -506,8 +800,10 @@ def create_event(
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
-    _: None = Depends(require_api_key),
+    principal: TenantPrincipal = Depends(require_api_key),
 ):
+    tenant_id = principal_tenant_id(principal)
+
     def record_ingestion(outcome: str) -> None:
         request.state.ingestion_metric_recorded = True
         if metrics_enabled():
@@ -533,7 +829,9 @@ def create_event(
         record_ingestion("rejected")
         raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
     if idempotency_key:
-        existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
+        existing = db.scalar(
+            select(Event).where(Event.tenant_id == tenant_id, Event.idempotency_key == idempotency_key)
+        )
         if existing:
             return reuse(existing)
 
@@ -543,6 +841,7 @@ def create_event(
             db, event_data.schema_id, event_data.schema_version, event_data.payload
         )
     event = Event(
+        tenant_id=tenant_id,
         schema_id=event_data.schema_id,
         schema_version=schema_version,
         event_type=event_data.event_type,
@@ -556,7 +855,9 @@ def create_event(
     except IntegrityError:
         db.rollback()
         if idempotency_key:
-            existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
+            existing = db.scalar(
+                select(Event).where(Event.tenant_id == tenant_id, Event.idempotency_key == idempotency_key)
+            )
             if existing:
                 return reuse(existing)
         record_ingestion("error")
@@ -630,8 +931,9 @@ def list_events(
     sort: Annotated[Literal["newest", "oldest", "attempts_desc"], Query()] = "newest",
     cursor: Annotated[str | None, Query()] = None,
     db: Session = Depends(get_db),
-    _: None = Depends(require_api_key),
+    principal: TenantPrincipal = Depends(require_api_key),
 ):
+    tenant_id = principal_tenant_id(principal)
     created_after = _normalize_event_timestamp(created_after, "created_after")
     created_before = _normalize_event_timestamp(created_before, "created_before")
     if created_after is not None and created_before is not None and created_after > created_before:
@@ -678,8 +980,8 @@ def list_events(
                 detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
             )
 
-    query = select(Event)
-    count_query = select(func.count()).select_from(Event)
+    query = select(Event).where(Event.tenant_id == tenant_id)
+    count_query = select(func.count()).select_from(Event).where(Event.tenant_id == tenant_id)
     if status:
         query = query.where(Event.status == status)
         count_query = count_query.where(Event.status == status)
@@ -781,8 +1083,13 @@ def list_events(
     response_model=EventResponse,
     responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
 )
-def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
-    event = db.get(Event, event_id)
+def get_event(
+    event_id: UUID,
+    db: Session = Depends(get_db),
+    principal: TenantPrincipal = Depends(require_api_key),
+):
+    tenant_id = principal_tenant_id(principal)
+    event = db.scalar(select(Event).where(Event.id == event_id, Event.tenant_id == tenant_id))
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found")
     return event_response(event)
@@ -793,8 +1100,13 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
     response_model=list[AttemptResponse],
     responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
 )
-def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
-    if db.get(Event, event_id) is None:
+def list_attempts(
+    event_id: UUID,
+    db: Session = Depends(get_db),
+    principal: TenantPrincipal = Depends(require_api_key),
+):
+    tenant_id = principal_tenant_id(principal)
+    if db.scalar(select(Event.id).where(Event.id == event_id, Event.tenant_id == tenant_id)) is None:
         raise HTTPException(status_code=404, detail="Event not found")
     attempts = db.scalars(
         select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id).order_by(DeliveryAttempt.attempt_number)
@@ -829,10 +1141,11 @@ def list_audit_logs(
     occurred_after: datetime | None = Query(default=None),
     occurred_before: datetime | None = Query(default=None),
     db: Session = Depends(get_db),
-    _: None = Depends(require_api_key),
+    principal: TenantPrincipal = Depends(require_api_key),
 ):
-    query = select(AuditLog)
-    count_query = select(func.count()).select_from(AuditLog)
+    tenant_id = principal_tenant_id(principal)
+    query = select(AuditLog).where(AuditLog.tenant_id == tenant_id)
+    count_query = select(func.count()).select_from(AuditLog).where(AuditLog.tenant_id == tenant_id)
     if action is not None:
         query = query.where(AuditLog.action == action.value)
         count_query = count_query.where(AuditLog.action == action.value)
@@ -882,22 +1195,10 @@ def replay_event(
     request: Request,
     response: Response,
     db: Session = Depends(get_db),
-    _: None = Depends(require_api_key),
+    principal: TenantPrincipal = Depends(require_api_key),
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    def schema(value: Event) -> EventResponse:
-        return EventResponse(
-            id=value.id,
-            event_type=value.event_type,
-            payload=value.payload,
-            status=value.status,
-            attempts=value.attempts,
-            created_at=value.created_at,
-            delivered_at=value.delivered_at,
-            next_attempt_at=value.next_attempt_at,
-            last_error=value.last_error,
-            request_id=value.request_id,
-        )
+    tenant_id = principal_tenant_id(principal)
 
     def record_replay(outcome: str) -> None:
         if metrics_enabled():
@@ -931,7 +1232,7 @@ def replay_event(
         if existing := find_replay():
             return reuse(existing)
 
-    original = db.get(Event, event_id)
+    original = db.scalar(select(Event).where(Event.id == event_id, Event.tenant_id == tenant_id))
     if original is None:
         record_replay("not_found")
         raise HTTPException(status_code=404, detail="Event not found")
@@ -950,6 +1251,7 @@ def replay_event(
 
     replay = Event(
         id=uuid4(),
+        tenant_id=tenant_id,
         event_type=original.event_type,
         payload=original.payload,
         request_id=request_id,
@@ -971,6 +1273,7 @@ def replay_event(
             "original_event_id": str(original.id),
             "replayed_event_id": str(replay.id),
         },
+        tenant_id=tenant_id,
     )
 
     try:

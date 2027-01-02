@@ -10,6 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY app ./app
 COPY migrations ./migrations
+RUN mkdir -p /var/lib/relaygrid/exports && chown -R relaygrid:relaygrid /var/lib/relaygrid
 USER 10001:10001
 
 EXPOSE 8000

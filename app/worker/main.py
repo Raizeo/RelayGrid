@@ -22,6 +22,7 @@ from sqlalchemy import case, delete, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app import telemetry
+from app.data_jobs import cleanup_expired_exports, process_one_data_job
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import (
     NetworkPolicy,
@@ -705,14 +706,13 @@ def run_worker() -> None:
     metrics_server = None
     health_server = None
 
-    metrics_server = start_worker_metrics_server()
-
     pool = ThreadPoolExecutor(
         max_workers=WORKER_CONCURRENCY,
         thread_name_prefix="relaygrid-delivery",
     )
     wait_for_pool = True
     next_retention_cleanup = 0.0
+    next_export_cleanup = 0.0
     try:
         metrics_server = start_worker_metrics_server()
         health_server = start_worker_health_server()
@@ -736,16 +736,27 @@ def run_worker() -> None:
                             "terminal_event_retention_cleanup_failed",
                             extra={"error": type(exc).__name__},
                         )
-                    next_retention_cleanup = (
-                        monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
-                    )
+                    next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
+
+                if monotonic_now >= next_export_cleanup:
+                    try:
+                        cleaned = cleanup_expired_exports()
+                        if cleaned:
+                            logger.info("expired_export_cleanup", extra={"deleted": cleaned})
+                    except Exception as exc:
+                        logger.warning("expired_export_cleanup_failed", extra={"error": type(exc).__name__})
+                    next_export_cleanup = monotonic_now + 60
 
                 if metrics_enabled():
                     refresh_queue_metrics()
 
-                claimed = claim_events(
-                    batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY)
-                )
+                try:
+                    data_job_worked = process_one_data_job()
+                except Exception:
+                    data_job_worked = False
+                    logger.exception("data_job_worker_error")
+
+                claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
                 mark_worker_heartbeat()
 
                 futures = [
@@ -764,9 +775,8 @@ def run_worker() -> None:
 
                 mark_worker_heartbeat()
 
-                if not claimed:
+                if not claimed and not data_job_worked:
                     stopping.wait(POLL_INTERVAL)
-
     finally:
         pool.shutdown(wait=wait_for_pool, cancel_futures=True)
 

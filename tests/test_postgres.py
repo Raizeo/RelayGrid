@@ -34,7 +34,7 @@ pytestmark = pytest.mark.postgres
 MIGRATIONS = [
     "0001_durable_delivery.sql",
     "0002_trace_context.sql",
-    "0005_replay_idempotency.sql",
+    "0007_replay_idempotency.sql",
 ]
 
 # The table from before attempts, leases and idempotency keys existed.
@@ -87,7 +87,11 @@ def test_migrated_tables_match_the_models(postgres):
 def test_audit_log_indexes_and_immutability(postgres):
     engine = postgres.kw["bind"]
     indexes = {index["name"] for index in inspect(engine).get_indexes("audit_logs")}
-    assert indexes == {"ix_audit_logs_occurred_at_id", "ix_audit_logs_resource"}
+    assert indexes == {
+        "ix_audit_logs_occurred_at_id",
+        "ix_audit_logs_resource",
+        "ix_audit_logs_tenant_occurred_id",
+    }
 
     with postgres() as db:
         original_id = uuid4()
@@ -371,7 +375,7 @@ def test_two_requests_with_one_idempotency_key_store_one_event(postgres):
         response = Response(status_code=202)  # what the route sets, a duplicate changes it
         request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
         with postgres() as db:
-            stored = receiver.create_event(body, request, response, idempotency_key="order-1", db=db, _=None)
+            stored = receiver.create_event(body, request, response, idempotency_key="order-1", db=db, principal=None)
         return stored.id, response.status_code
 
     with ThreadPoolExecutor(2) as pool:
@@ -434,7 +438,7 @@ def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(p
         request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
         with postgres() as db:
             try:
-                receiver.create_event(body, request, response, idempotency_key="conflict-race", db=db, _=None)
+                receiver.create_event(body, request, response, idempotency_key="conflict-race", db=db, principal=None)
                 return response.status_code
             except HTTPException as exc:
                 return exc.status_code
@@ -527,7 +531,7 @@ def test_retry_matches_what_jsonb_returns(postgres):
         response = Response(status_code=202)
         with postgres() as db:
             try:
-                receiver.create_event(body, request, response, idempotency_key=key, db=db, _=None)
+                receiver.create_event(body, request, response, idempotency_key=key, db=db, principal=None)
             except HTTPException as exc:
                 return exc.status_code
         return response.status_code
@@ -676,11 +680,7 @@ def test_migration_0005_succeeds_with_consistent_existing_records(postgres_url, 
                 {"id": uuid4(), "eid": event_id, "started": now, "completed": now + timedelta(seconds=1)},
             )
 
-        assert migrate(migration_dir=migrations_dir) == [
-            "0005_payload_digest.sql",
-            "0005_replay_idempotency.sql",
-            "0005_timestamp_invariants.sql",
-        ]
+        assert migrate(migration_dir=migrations_dir) == ["0005_timestamp_invariants.sql"]
         with engine.connect() as conn:
             constraints = {
                 row[0]
@@ -792,7 +792,7 @@ def test_migration_adds_the_registry_to_a_database_with_events(
 ):
     migration_dir = Path(__file__).resolve().parents[1] / "migrations"
     for path in migration_dir.glob("*.sql"):
-        if path.name < "0007":
+        if path.name < "0009":
             (tmp_path / path.name).write_text(path.read_text())
     migrate(migration_dir=tmp_path)
     engine = create_engine(postgres_url)
@@ -803,7 +803,7 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == ["0009_event_schema_registry.sql"]
 
     with engine.connect() as connection:
         row = connection.execute(

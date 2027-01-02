@@ -172,9 +172,9 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
         if (
             _column_exists(connection, "events", "replay_idempotency_key")
             and _column_exists(connection, "events", "replay_source_id")
-            and "0005_replay_idempotency.sql" in available
+            and "0007_replay_idempotency.sql" in available
         ):
-            adopted.add("0005_replay_idempotency.sql")
+            adopted.add("0007_replay_idempotency.sql")
 
         if (
             _column_exists(connection, "events", "error_code")
@@ -183,8 +183,8 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
         ):
             adopted.add("0003_delivery_error_codes.sql")
 
-        if _column_exists(connection, "events", "payload_sha256") and "0005_payload_digest.sql" in available:
-            adopted.add("0005_payload_digest.sql")
+        if _column_exists(connection, "events", "payload_sha256") and "0006_payload_digest.sql" in available:
+            adopted.add("0006_payload_digest.sql")
 
     has_audit_logs = _table_exists(connection, "audit_logs") and all(
         _column_exists(connection, "audit_logs", column)
@@ -211,12 +211,24 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
 
     if (
         has_0001
+        and has_audit_logs
+        and _table_exists(connection, "tenants")
+        and _table_exists(connection, "api_credentials")
+        and _table_exists(connection, "data_jobs")
+        and _column_exists(connection, "events", "tenant_id")
+        and _column_exists(connection, "audit_logs", "tenant_id")
+        and "0008_tenant_data_jobs.sql" in available
+    ):
+        adopted.add("0008_tenant_data_jobs.sql")
+
+    if (
+        has_0001
         and _table_exists(connection, "event_schema_versions")
         and _table_exists(connection, "event_schema_activations")
         and _column_exists(connection, "events", "schema_version")
-        and "0007_event_schema_registry.sql" in available
+        and "0009_event_schema_registry.sql" in available
     ):
-        adopted.add("0007_event_schema_registry.sql")
+        adopted.add("0009_event_schema_registry.sql")
 
     if adopted:
         with connection.transaction():

@@ -58,7 +58,7 @@ def test_event_ingestion_lists_details_and_attempt_history(database):
             response,
             idempotency_key=None,
             db=db,
-            _=None,
+            principal=None,
         )
         route = next(route for route in receiver.app.routes if route.path == "/v1/events" and "POST" in route.methods)
         assert route.status_code == 202
@@ -67,12 +67,12 @@ def test_event_ingestion_lists_details_and_attempt_history(database):
         assert UUID(str(event.id))
         assert response.headers["x-request-id"] == "request-123"
 
-        page = receiver.list_events(limit=10, offset=0, status="pending", event_type=None, db=db, _=None)
+        page = receiver.list_events(limit=10, offset=0, status="pending", event_type=None, db=db, principal=None)
         assert page.total == 1
         assert page.items[0].id == event.id
-        detail = receiver.get_event(event.id, db=db, _=None)
+        detail = receiver.get_event(event.id, db=db, principal=None)
         assert detail.payload == {"id": "pay_1"}
-        assert receiver.list_attempts(event.id, db=db, _=None) == []
+        assert receiver.list_attempts(event.id, db=db, principal=None) == []
 
 
 def test_error_codes_are_exposed_in_event_and_attempt_api_responses(client, monkeypatch):
@@ -110,7 +110,7 @@ def test_idempotency_key_returns_existing_event(database):
         assert route.status_code == 202
         assert repeated_response.status_code == 200
         assert repeated.id == first.id
-        assert receiver.list_events(limit=50, offset=0, status=None, event_type=None, db=db, _=None).total == 1
+        assert receiver.list_events(limit=50, offset=0, status=None, event_type=None, db=db, principal=None).total == 1
 
 
 def test_idempotency_key_conflict_returns_409_without_leaking_payload(client):
@@ -283,12 +283,12 @@ def test_replay_creates_a_new_event(database):
             Response(),
             idempotency_key=None,
             db=db,
-            _=None,
+            principal=None,
         )
         replay = receiver.replay_event(original.id, request(), Response(), db, None)
         assert replay.id != original.id
         assert replay.event_type == original.event_type
-        page = receiver.list_events(limit=50, offset=0, status=None, event_type=None, db=db, _=None)
+        page = receiver.list_events(limit=50, offset=0, status=None, event_type=None, db=db, principal=None)
         assert page.total == 2
 
 

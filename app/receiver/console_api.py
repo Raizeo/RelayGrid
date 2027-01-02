@@ -17,6 +17,7 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app import telemetry
+from app.auth import TenantPrincipal
 from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import DeliveryAttempt, Event
@@ -159,7 +160,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
         status: Literal["processing", "delivered", "retry_scheduled", "failed", "interrupted"] | None = None,
         cursor: str | None = Query(default=None),
         db: Session = Depends(get_db),
-        _: None = Depends(auth_dependency),
+        principal: TenantPrincipal = Depends(auth_dependency),
     ):
         def _decode(tok):
             try:
@@ -178,8 +179,10 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
 
         query = select(DeliveryAttempt, Event.event_type, Event.status, Event.request_id).join(
             Event, DeliveryAttempt.event_id == Event.id
-        )
-        count_query = select(func.count()).select_from(DeliveryAttempt)
+        ).where(Event.tenant_id == principal.tenant_id)
+        count_query = select(func.count()).select_from(DeliveryAttempt).join(
+            Event, DeliveryAttempt.event_id == Event.id
+        ).where(Event.tenant_id == principal.tenant_id)
         if status:
             query = query.where(DeliveryAttempt.status == status)
             count_query = count_query.where(DeliveryAttempt.status == status)
@@ -263,7 +266,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
     def analytics_summary(
         range_key: RangeKey = Query(default="24h", alias="range"),
         db: Session = Depends(get_db),
-        _: None = Depends(auth_dependency),
+        principal: TenantPrincipal = Depends(auth_dependency),
     ):
         now = datetime.now(timezone.utc)
         if range_key == "24h":
@@ -286,7 +289,9 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             fmt = "%b %d"
 
         event_window = and_(
-            Event.created_at >= window_start, Event.created_at < window_end
+            Event.tenant_id == principal.tenant_id,
+            Event.created_at >= window_start,
+            Event.created_at < window_end
         )
         attempt_window = and_(
             DeliveryAttempt.started_at >= window_start,
@@ -390,7 +395,10 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
                     count.filter(ms.between(100, 499)).label("medium"),
                     count.filter(ms.between(500, 1999)).label("slow"),
                     count.filter(ms >= 2000).label("long"),
-                ).where(attempt_window)
+                )
+                .select_from(DeliveryAttempt)
+                .join(Event, DeliveryAttempt.event_id == Event.id)
+                .where(Event.tenant_id == principal.tenant_id, attempt_window)
             )
             .mappings()
             .one()
@@ -410,7 +418,9 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
             # Same nearest rank as before, fetching only the selected duration.
             p95_latency = db.scalar(
                 select(ms)
-                .where(attempt_window, duration.is_not(None))
+                .select_from(DeliveryAttempt)
+                .join(Event, DeliveryAttempt.event_id == Event.id)
+                .where(Event.tenant_id == principal.tenant_id, attempt_window, duration.is_not(None))
                 .order_by(duration)
                 .offset(math.ceil(0.95 * duration_total) - 1)
                 .limit(1)
@@ -443,7 +453,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
         )
 
     @router.get("/system/info", response_model=SystemInfo)
-    def system_info(_: None = Depends(auth_dependency)):
+    def system_info(_principal: TenantPrincipal = Depends(auth_dependency)):
         settings = get_settings()
         return SystemInfo(
             version="0.2.0",
