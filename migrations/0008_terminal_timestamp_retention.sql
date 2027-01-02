@@ -7,4 +7,4 @@ ALTER TABLE events
 
 CREATE INDEX IF NOT EXISTS ix_events_terminal_retention
     ON events (terminal_at, id)
-    WHERE status IN ('delivered', 'failed') AND terminal_at IS NOT NULL;
+    WHERE (status = 'delivered' OR status = 'failed') AND terminal_at IS NOT NULL;

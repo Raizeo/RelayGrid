@@ -46,8 +46,8 @@ class Event(Base):
             "ix_events_terminal_retention",
             "terminal_at",
             "id",
-            postgresql_where=text("status IN ('delivered', 'failed') AND terminal_at IS NOT NULL"),
-            sqlite_where=text("status IN ('delivered', 'failed') AND terminal_at IS NOT NULL"),
+            postgresql_where=text("(status = 'delivered' OR status = 'failed') AND terminal_at IS NOT NULL"),
+            sqlite_where=text("(status = 'delivered' OR status = 'failed') AND terminal_at IS NOT NULL"),
         ),
     )
 
