@@ -65,6 +65,18 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
 | `WORKER_HEALTH_PORT` | `9001` | Keep private; must differ from the worker metrics port |
 | `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | Must allow at least the delivery timeout plus polling interval |
 
+### Container Hardening & Log Rotation (`docker-compose.prod.yml`)
+
+The self-hosted production Compose stack runs `migrate`, `api`, and `worker` with `read_only: true` and a size-bounded, non-executable `/tmp` `tmpfs` mount (`/tmp:rw,noexec,nosuid,size=64m`) so the container root filesystem cannot be modified at runtime (`postgres` keeps a writable root filesystem for its runtime sockets). All four services also enforce configurable memory/PID ceilings and `json-file` log rotation via a shared `x-logging` anchor:
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `POSTGRES_MEM_LIMIT` / `POSTGRES_PIDS_LIMIT` | `1g` / `256` | Memory and PID caps for `postgres` |
+| `MIGRATE_MEM_LIMIT` / `MIGRATE_PIDS_LIMIT` | `512m` / `128` | Memory and PID caps for one-shot `migrate` |
+| `API_MEM_LIMIT` / `API_PIDS_LIMIT` | `512m` / `128` | Memory and PID caps for `api` |
+| `WORKER_MEM_LIMIT` / `WORKER_PIDS_LIMIT` | `512m` / `128` | Memory and PID caps for `worker` |
+| `LOG_MAX_SIZE` / `LOG_MAX_FILE` | `10m` / `5` | `json-file` log rotation limits across all services |
+
 ### Frontend (Vercel Project Settings)
 
 | Variable | Value | Scope |

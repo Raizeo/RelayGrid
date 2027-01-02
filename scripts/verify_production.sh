@@ -109,6 +109,10 @@ if [[ -n "${RELAYGRID_API_KEY:-}" ]]; then
     -H "X-API-Key: ${RELAYGRID_API_KEY}" "${API_URL}/v1/events"
   check_status "Authenticated GET /v1/analytics/summary?range=7d" "200" \
     -H "X-API-Key: ${RELAYGRID_API_KEY}" "${API_URL}/v1/analytics/summary?range=7d"
+  check_status "Authenticated GET /v1/schemas" "200" \
+    -H "X-API-Key: ${RELAYGRID_API_KEY}" "${API_URL}/v1/schemas"
+  check_status "Authenticated GET /v1/audit-logs" "200" \
+    -H "X-API-Key: ${RELAYGRID_API_KEY}" "${API_URL}/v1/audit-logs"
 else
   echo "SKIP: Set RELAYGRID_API_KEY to verify authenticated /v1 endpoints."
 fi
