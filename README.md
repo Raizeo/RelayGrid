@@ -835,6 +835,99 @@ assert verify(body, header, ["example-secret-not-for-production"])
 assert not verify(body + b" ", header, ["example-secret-not-for-production"])
 ```
 
+
+### Local sender and webhook receiver
+
+RelayGrid includes a small CLI for submitting test events and a local HTTP
+receiver for inspecting webhook deliveries and verifying their signatures.
+
+#### Send test events
+
+With the RelayGrid API running, submit the default payment event:
+
+```bash
+python -m app.sender.main send
+```
+
+Submit three events:
+
+```bash
+python -m app.sender.main send --count 3
+```
+
+Customize the event type and payload:
+
+```bash
+python -m app.sender.main send \
+  --event-type payment.succeeded \
+  --payload '{"payment_id":"pay_456","amount":1500,"currency":"INR"}' \
+  --idempotency-key example-payment-pay_456
+```
+
+Payloads can also be loaded from a JSON file:
+
+```bash
+python -m app.sender.main send --payload @payload.json
+```
+
+The sender uses `RELAYGRID_INGEST_URL` when configured, otherwise it
+defaults to `http://127.0.0.1:8001/v1/events`. Set `RELAYGRID_API_KEY`
+through the environment when API authentication is enabled.
+
+The CLI reports accepted events, duplicates, HTTP errors, and a final summary.
+The `--count` option accepts values from 1 to 100.
+
+#### Run the local webhook receiver
+
+Start the receiver in a separate terminal:
+
+```bash
+python -m app.sender.main verify-receiver --port 9001
+```
+
+It binds to `127.0.0.1` by default and prints incoming event IDs,
+event types, and a limited set of non-sensitive HTTP headers.
+
+To verify delivery signatures, configure the same signing secret used by
+the RelayGrid worker before starting the receiver.
+
+PowerShell:
+
+```powershell
+$env:DELIVERY_SIGNING_SECRET = "your-local-test-secret"
+python -m app.sender.main verify-receiver --port 9001
+```
+
+The receiver validates the `X-RelayGrid-Signature-V1` header using HMAC-SHA256
+and constant-time comparison. Invalid or missing signatures are rejected
+when signature verification is enabled.
+
+#### Simulate delivery failures and delays
+
+Return HTTP 500 to simulate a server failure:
+
+```bash
+python -m app.sender.main verify-receiver --port 9001 --status 500
+```
+
+Return HTTP 429 to simulate rate limiting:
+
+```bash
+python -m app.sender.main verify-receiver --port 9001 --status 429
+```
+
+Delay responses to test worker timeout and retry behavior:
+
+```bash
+python -m app.sender.main verify-receiver --port 9001 --delay-ms 2000
+```
+
+Stop the receiver with `Ctrl+C`.
+
+The receiver is intended for local development and testing. It does not
+replace the production webhook receiver or delivery conformance suite.
+
+
 ### Key rotation
 
 The worker signs with one secret at a time. To rotate without rejecting
