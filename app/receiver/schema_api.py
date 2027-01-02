@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, exists, func, select, text
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
@@ -33,11 +33,14 @@ class SchemaCreate(BaseModel):
         return document
 
 
+SchemaStatus = Literal["draft", "active", "superseded"]
+
+
 class SchemaResponse(BaseModel):
     schema_id: str
     version: int
     document: dict[str, Any]
-    status: Literal["draft", "active", "superseded"]
+    status: SchemaStatus
     created_at: datetime
 
 
@@ -66,6 +69,44 @@ def _latest_activation(db: Session, schema_id: str) -> EventSchemaActivation | N
         .where(EventSchemaActivation.schema_id == schema_id)
         .order_by(EventSchemaActivation.sequence.desc())
         .limit(1)
+    )
+
+
+def _status_filter(status: SchemaStatus):
+    if status == "draft":
+        return ~exists(
+            select(EventSchemaActivation.version).where(
+                EventSchemaActivation.schema_id == EventSchemaVersion.schema_id,
+                EventSchemaActivation.version == EventSchemaVersion.version,
+            )
+        )
+    latest_sequence = (
+        select(
+            EventSchemaActivation.schema_id.label("schema_id"),
+            func.max(EventSchemaActivation.sequence).label("max_sequence"),
+        )
+        .group_by(EventSchemaActivation.schema_id)
+        .subquery()
+    )
+    sequence_match = (
+        EventSchemaActivation.sequence == latest_sequence.c.max_sequence
+        if status == "active"
+        else EventSchemaActivation.sequence < latest_sequence.c.max_sequence
+    )
+    return exists(
+        select(EventSchemaActivation.version)
+        .select_from(EventSchemaActivation)
+        .join(
+            latest_sequence,
+            and_(
+                EventSchemaActivation.schema_id == latest_sequence.c.schema_id,
+                sequence_match,
+            ),
+        )
+        .where(
+            EventSchemaActivation.schema_id == EventSchemaVersion.schema_id,
+            EventSchemaActivation.version == EventSchemaVersion.version,
+        )
     )
 
 
@@ -177,6 +218,7 @@ def create_schema_router(auth_dependency) -> APIRouter:
     @router.get("", response_model=SchemaPage, responses={422: {"model": ErrorEnvelope}})
     def list_versions(
         schema_id: Annotated[str | None, Query(pattern=SCHEMA_ID_PATTERN)] = None,
+        status: SchemaStatus | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
         db: Session = Depends(get_db),
@@ -186,6 +228,10 @@ def create_schema_router(auth_dependency) -> APIRouter:
         if schema_id is not None:
             query = query.where(EventSchemaVersion.schema_id == schema_id)
             count = count.where(EventSchemaVersion.schema_id == schema_id)
+        if status is not None:
+            predicate = _status_filter(status)
+            query = query.where(predicate)
+            count = count.where(predicate)
         records = db.scalars(
             query.order_by(EventSchemaVersion.schema_id, EventSchemaVersion.version)
             .limit(limit)
@@ -197,6 +243,38 @@ def create_schema_router(auth_dependency) -> APIRouter:
             limit=limit,
             offset=offset,
         )
+
+    @router.get(
+        "/{schema_id}",
+        response_model=SchemaResponse,
+        responses={404: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
+    )
+    def get_active_schema(
+        schema_id: Annotated[str, Path(pattern=SCHEMA_ID_PATTERN)],
+        db: Session = Depends(get_db),
+    ):
+        current = _latest_activation(db, schema_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Active schema version not found")
+        record = db.get(EventSchemaVersion, (schema_id, current.version))
+        if record is None:
+            raise HTTPException(status_code=404, detail="Active schema version not found")
+        return _responses(db, [record])[0]
+
+    @router.get(
+        "/{schema_id}/versions/{version}",
+        response_model=SchemaResponse,
+        responses={404: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
+    )
+    def get_schema_version(
+        schema_id: Annotated[str, Path(pattern=SCHEMA_ID_PATTERN)],
+        version: Annotated[int, Path(ge=1, le=MAX_VERSION)],
+        db: Session = Depends(get_db),
+    ):
+        record = db.get(EventSchemaVersion, (schema_id, version))
+        if record is None:
+            raise HTTPException(status_code=404, detail="Schema version not found")
+        return _responses(db, [record])[0]
 
     @router.post(
         "/{schema_id}/versions/{version}/activate",

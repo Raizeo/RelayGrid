@@ -36,6 +36,10 @@ def test_committed_openapi_is_current():
         "/v1/attempts": {"get"},
         "/v1/analytics/summary": {"get"},
         "/v1/system/info": {"get"},
+        "/v1/schemas": {"get", "post"},
+        "/v1/schemas/{schema_id}": {"get"},
+        "/v1/schemas/{schema_id}/versions/{version}": {"get"},
+        "/v1/schemas/{schema_id}/versions/{version}/activate": {"post"},
     }
     for path, methods in expected.items():
         assert methods <= schema["paths"][path].keys()
