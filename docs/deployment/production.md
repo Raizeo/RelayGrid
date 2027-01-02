@@ -77,6 +77,18 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
 ## Migrations, Health, and Worker Lifecycle
 
 1. **Migrations run before API startup:** Both `render.yaml` (`preDeployCommand`) and `docker-compose.prod.yml` (dedicated `migrate` service with `condition: service_completed_successfully`) run `python -m app.db.migrate`. Version tracking (`schema_migrations`) and a PostgreSQL advisory lock prevent duplicate or racing migrations.
+
+   **Indexes on live tables:** A plain `CREATE INDEX` blocks writes until the index is built. To build it while the API keeps accepting events, put it in a migration of its own whose first line is the directive:
+
+   ```sql
+   -- relaygrid:no-transaction
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_events_created_at ON events (created_at);
+   ```
+
+   - Such a file may only contain `CREATE INDEX CONCURRENTLY` with an index name and `DROP INDEX CONCURRENTLY`. Nothing is rolled back when a statement fails, so other changes belong in an ordinary migration. An unknown or misplaced `-- relaygrid:` directive stops the run before any SQL.
+   - Always write `IF NOT EXISTS` and `IF EXISTS`. After a failure the whole file runs again, and the statements that already worked must not fail the second time.
+   - An interrupted build leaves an invalid index, which slows down writes and isn't used by queries. The next run drops it, builds it again, and records the migration only when the index is valid. `find_invalid_indexes()` in `app/db/migrate.py` lists such indexes without changing anything.
+   - A build waits for older transactions and can take long on a large table. Migrations don't use `DB_STATEMENT_TIMEOUT_MS`. They keep the limit of the server or the database role, unless `DB_MIGRATION_STATEMENT_TIMEOUT_MS` sets one for each statement in these files (`0` means no limit). The previous value is restored afterwards.
 2. **Health & Readiness:**
    - `/health` verifies database connectivity (`SELECT 1`).
    - `/ready` verifies the required schema tables/columns exist and gates traffic routing.

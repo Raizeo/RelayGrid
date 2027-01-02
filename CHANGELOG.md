@@ -21,6 +21,7 @@ The project is currently under active development.
 - `event_duplicate` and `event_idempotency_conflict` logs, and ingestion outcome metrics that exist from startup.
 - Optional HMAC-SHA256 signing of outbound deliveries (`DELIVERY_SIGNING_SECRET`).
 - Operator commands (`python -m app.ops`) to look at the queue and release expired leases without the API.
+- Migrations that start with `-- relaygrid:no-transaction` can build indexes with `CREATE INDEX CONCURRENTLY`, and clean up after an interrupted build.
 
 ### Fixed
 - Retries with `-0.0` or numbers from `1e16` up no longer return `409 Conflict` on PostgreSQL.
