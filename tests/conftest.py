@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -52,6 +52,13 @@ def postgres(postgres_url, migrate, monkeypatch):
     engine.dispose()
 
 
+def enable_sqlite_foreign_keys(connection, _record):
+    # SQLite ignores foreign keys unless each connection asks for them.
+    cursor = connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
 @pytest.fixture
 def sqlite(monkeypatch):
     engine = create_engine(
@@ -59,6 +66,7 @@ def sqlite(monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+    event.listen(engine, "connect", enable_sqlite_foreign_keys)
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
