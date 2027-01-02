@@ -138,6 +138,19 @@ app = FastAPI(
 cors_origins = list(_settings.api.cors_origins)
 
 
+SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+)
+
+
+def _header_values(request: Request, name: str) -> list[str]:
+    """Return every header occurrence for name (lowercase-insensitive)."""
+    return request.headers.getlist(name)
+
+
 class RequestIdMiddleware:
     def __init__(self, application):
         self.application = application
@@ -146,9 +159,15 @@ class RequestIdMiddleware:
         if scope["type"] != "http":
             await self.application(scope, receive, send)
             return
-        headers = dict(scope.get("headers", []))
-        incoming = headers.get(b"x-request-id", b"").decode("latin-1")
-        request_id = incoming if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", incoming) else str(uuid4())
+        values = [
+            value.decode("latin-1")
+            for name, value in scope.get("headers", [])
+            if name.lower() == b"x-request-id"
+        ]
+        if len(values) == 1 and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", values[0]):
+            request_id = values[0]
+        else:
+            request_id = str(uuid4())
         scope.setdefault("state", {})["request_id"] = request_id
 
         async def send_with_request_id(message):
@@ -218,6 +237,33 @@ app.add_middleware(
     allow_headers=["Content-Type", "Idempotency-Key", "X-API-Key", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
 )
+
+
+class SecurityHeadersMiddleware:
+    """Attach baseline HTTP security headers without overwriting route-explicit values."""
+
+    def __init__(self, application):
+        self.application = application
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.application(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message):
+            if message["type"] == "http.response.start":
+                response_headers = list(message.get("headers", []))
+                present = {name.lower() for name, _ in response_headers}
+                for name, value in SECURITY_HEADERS:
+                    if name not in present:
+                        response_headers.append((name, value))
+                message["headers"] = response_headers
+            await send(message)
+
+        await self.application(scope, receive, send_with_security_headers)
+
+
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
@@ -354,7 +400,11 @@ class AttemptResponse(BaseModel):
     next_retry_at: datetime | None
 
 
-async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+async def require_api_key(
+    request: Request, x_api_key: str | None = Header(default=None)
+) -> None:
+    if len(_header_values(request, "x-api-key")) > 1:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
     expected = os.getenv("RELAYGRID_API_KEY")
     if expected is not None and expected.strip():
         if x_api_key is None or not hmac.compare_digest(
@@ -529,6 +579,10 @@ def create_event(
 
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
+    idempotency_headers = _header_values(request, "idempotency-key")
+    if len(idempotency_headers) > 1:
+        record_ingestion("rejected")
+        raise HTTPException(status_code=422, detail="Duplicate Idempotency-Key header")
     if idempotency_key is not None and not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, idempotency_key):
         record_ingestion("rejected")
         raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
