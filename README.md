@@ -618,7 +618,10 @@ target. Destination registration and fan-out are not implemented yet.
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
 | `MAX_DELIVERY_ATTEMPTS` | `5` | integer `>= 1` | Worker retry cap |
 | `WORKER_BATCH_SIZE` | `10` | integer `>= 1` | Worker claim batch size |
-| `EVENT_RETENTION_DAYS` | `30` | integer `0..36500`; `0` disables cleanup | Worker terminal event retention |
+| `EVENT_RETENTION_ENABLED` | `false` | boolean (`true`/`false`) | Explicitly enables terminal event retention cleanup |
+| `EVENT_RETENTION_DAYS` | `30` | integer `0..36500` | Fallback retention age for outcomes without a specific age |
+| `EVENT_RETENTION_DELIVERED_DAYS` | unset (uses `EVENT_RETENTION_DAYS`) | integer `0..36500` | Retention age for delivered events; `0` keeps delivered events |
+| `EVENT_RETENTION_FAILED_DAYS` | unset (uses `EVENT_RETENTION_DAYS`) | integer `0..36500` | Retention age for failed events; `0` keeps failed events |
 | `EVENT_RETENTION_BATCH_SIZE` | `100` | integer `1..10000` | Maximum terminal events deleted per cleanup transaction |
 | `EVENT_RETENTION_INTERVAL_SECONDS` | `60` | finite number `>= 1` | Worker cleanup interval |
 | `WORKER_CONCURRENCY` | `4` | integer `>= 1` | Worker thread pool size |
@@ -637,19 +640,38 @@ All backend settings are validated once at startup in `app/settings.py`; invalid
 
 ### Terminal event retention
 
-Workers periodically delete delivered and failed events whose terminal timestamp
-is older than `EVENT_RETENTION_DAYS`, in batches of at most
-`EVENT_RETENTION_BATCH_SIZE`. Delivered events age from `delivered_at`; failed
-events age from their latest completed delivery attempt. Legacy terminal rows
-without the corresponding timestamp fall back to `created_at`. Pending,
-retry-scheduled, and processing events are never eligible. PostgreSQL workers
-lock candidate event rows with `FOR UPDATE SKIP LOCKED`, so concurrent cleanup
-workers take separate batches without holding locks while sending deliveries.
-Deleting an event also deletes its delivery attempts. Its idempotency key is
-kept for the same retention period and becomes reusable when the event is
-deleted; clients should avoid reusing keys inside that period. Set
-`EVENT_RETENTION_DAYS=0` to disable cleanup. This feature adds no schema
-migration.
+Retention cleanup is **disabled by default**. Set `EVENT_RETENTION_ENABLED=true`
+to opt in explicitly; delivered and failed outcomes then age against separate
+cutoffs (`EVENT_RETENTION_DELIVERED_DAYS` and `EVENT_RETENTION_FAILED_DAYS`),
+each falling back to `EVENT_RETENTION_DAYS` when unset. Setting an age to `0`
+keeps events of that outcome forever. Workers periodically delete eligible
+terminal events in batches of at most `EVENT_RETENTION_BATCH_SIZE`. Delivered
+events age from `delivered_at`; failed events age from their latest completed
+delivery attempt. Legacy terminal rows without the corresponding timestamp fall
+back to `created_at`.
+
+| Status | Age timestamp | Deletion effect |
+| --- | --- | --- |
+| `delivered` | `delivered_at`, else `created_at` | Event and its delivery attempts are deleted together |
+| `failed` | Latest attempt `completed_at`, else `created_at` | Event and its delivery attempts are deleted together |
+| `pending`, `retry_scheduled`, `processing` | — | Never eligible, including any unexpired lease |
+| Replay lineage (a replay, or an event another event replays from) | — | Never eligible |
+
+PostgreSQL workers lock candidate event rows with `FOR UPDATE SKIP LOCKED`, so
+concurrent cleanup workers take separate batches without holding locks while
+sending deliveries. Audit log records are not deleted by retention. Cleanup
+exposes `relaygrid_event_retention_deleted_total` (by status),
+`relaygrid_event_retention_cleanup_failures_total`, and
+`relaygrid_event_retention_duration_seconds`; payload contents are never
+logged.
+
+Idempotency contract: an event's idempotency key stays reserved while the
+event exists and becomes reusable only when retention deletes the event, so
+the retention age doubles as the idempotency window for that outcome. Clients
+should avoid reusing keys inside that period. Take backups before enabling
+cleanup if deleted payloads or attempt history must remain recoverable; rows
+deleted by retention are not restored automatically. This feature adds no
+schema migration.
 
 ### Install dependencies
 

@@ -69,7 +69,10 @@ class WorkerSettings:
     health_port: int = 9001
     health_max_stall_seconds: float = 35.0
     queue_metrics_refresh_seconds: float = 15.0
+    event_retention_enabled: bool = False
     event_retention_days: int = 30
+    event_retention_delivered_days: int | None = None
+    event_retention_failed_days: int | None = None
     event_retention_batch_size: int = 100
     event_retention_interval_seconds: float = 60.0
     # repr=False keeps the secret out of logged or printed settings.
@@ -337,6 +340,31 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
             "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH"
         )
 
+    retention_enabled = parse_bool_str(
+        env.get("EVENT_RETENTION_ENABLED"), name="EVENT_RETENTION_ENABLED", default=False
+    )
+    retention_days = _parse_int(env, "EVENT_RETENTION_DAYS", 30, min_value=0, max_value=36500)
+
+    def _optional_retention_days(name: str) -> int | None:
+        raw = env.get(name)
+        if raw is None or not raw.strip():
+            return None
+        return _parse_int(env, name, 0, min_value=0, max_value=36500)
+
+    retention_delivered_days = _optional_retention_days("EVENT_RETENTION_DELIVERED_DAYS")
+    retention_failed_days = _optional_retention_days("EVENT_RETENTION_FAILED_DAYS")
+    effective_delivered_days = (
+        retention_delivered_days if retention_delivered_days is not None else retention_days
+    )
+    effective_failed_days = (
+        retention_failed_days if retention_failed_days is not None else retention_days
+    )
+    if retention_enabled and effective_delivered_days <= 0 and effective_failed_days <= 0:
+        raise SettingsError(
+            "EVENT_RETENTION_ENABLED requires EVENT_RETENTION_DELIVERED_DAYS, "
+            "EVENT_RETENTION_FAILED_DAYS, or EVENT_RETENTION_DAYS to be greater than 0"
+        )
+
     return WorkerSettings(
         delivery_signing_secret=signing_secret if signing_secret.strip() else None,
         delivery_ca_bundle_path=ca_bundle_path,
@@ -376,9 +404,10 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         queue_metrics_refresh_seconds=_parse_float(
             env, "QUEUE_METRICS_REFRESH_SECONDS", 15.0, min_value=0.1
         ),
-        event_retention_days=_parse_int(
-            env, "EVENT_RETENTION_DAYS", 30, min_value=0, max_value=36500
-        ),
+        event_retention_enabled=retention_enabled,
+        event_retention_days=retention_days,
+        event_retention_delivered_days=retention_delivered_days,
+        event_retention_failed_days=retention_failed_days,
         event_retention_batch_size=_parse_int(
             env, "EVENT_RETENTION_BATCH_SIZE", 100, min_value=1, max_value=10_000
         ),
