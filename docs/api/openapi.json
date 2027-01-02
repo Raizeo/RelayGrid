@@ -380,6 +380,10 @@
             ],
             "title": "Actor Id"
           },
+          "entry_hash": {
+            "title": "Entry Hash",
+            "type": "string"
+          },
           "id": {
             "format": "uuid",
             "title": "Id",
@@ -415,10 +419,16 @@
           "resource_type": {
             "title": "Resource Type",
             "type": "string"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
           }
         },
         "required": [
           "id",
+          "seq",
+          "entry_hash",
           "occurred_at",
           "action",
           "resource_type",
@@ -1284,6 +1294,24 @@
     "/metrics": {
       "get": {
         "operationId": "metrics_endpoint_metrics_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -1292,6 +1320,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation Error"
           },
           "500": {
             "content": {

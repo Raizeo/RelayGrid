@@ -25,6 +25,7 @@ from app import telemetry
 from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import AuditLog, DeliveryAttempt, Event
+from app.db.verify_audit_log import register_audit_chain_listener
 from app.integrity import payload_sha256, verify_payload
 from app.json_equality import json_equal
 from app.metrics import (
@@ -244,6 +245,7 @@ AUDIT_METADATA_ALLOWLIST = {
 
 register_error_handlers(app)
 install_error_openapi_schema(app)
+register_audit_chain_listener()
 
 
 class EventCreate(BaseModel):
@@ -323,6 +325,8 @@ class EventPage(BaseModel):
 
 class AuditLogResponse(BaseModel):
     id: UUID
+    seq: int
+    entry_hash: str
     occurred_at: datetime
     action: AuditAction
     resource_type: str
@@ -831,6 +835,24 @@ def list_audit_logs(
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
+    occurred_after = _normalize_event_timestamp(occurred_after, "occurred_after")
+    occurred_before = _normalize_event_timestamp(occurred_before, "occurred_before")
+    if (
+        occurred_after is not None
+        and occurred_before is not None
+        and occurred_after > occurred_before
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "value_error",
+                    "loc": ["query"],
+                    "msg": "occurred_after must not be later than occurred_before",
+                }
+            ],
+        )
+
     query = select(AuditLog)
     count_query = select(func.count()).select_from(AuditLog)
     if action is not None:
@@ -855,6 +877,8 @@ def list_audit_logs(
         items=[
             AuditLogResponse(
                 id=record.id,
+                seq=record.seq,
+                entry_hash=record.entry_hash,
                 occurred_at=record.occurred_at,
                 action=record.action,
                 resource_type=record.resource_type,
