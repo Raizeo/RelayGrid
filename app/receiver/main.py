@@ -25,6 +25,7 @@ from app import telemetry
 from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import AuditLog, DeliveryAttempt, Event
+from app.db.wakeup import notify_workers
 from app.integrity import payload_sha256, verify_payload
 from app.json_equality import json_equal
 from app.metrics import (
@@ -429,6 +430,7 @@ def save_event(
         db.add(event)
         if audit_log is not None:
             db.add(audit_log)
+        notify_workers(db)
         db.commit()
         db.refresh(event)
         span.set_attribute("relaygrid.event.id", str(event.id))

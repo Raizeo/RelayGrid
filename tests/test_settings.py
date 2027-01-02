@@ -33,7 +33,7 @@ def test_defaults_with_database_url():
     assert settings.worker.max_delivery_attempts == 5
     assert settings.worker.batch_size == 10
     assert settings.worker.concurrency == 4
-    assert settings.worker.poll_interval_seconds == 2.0
+    assert settings.worker.poll_interval_seconds == 10.0
     assert settings.worker.retry_backoff_base_seconds == 2.0
     assert settings.worker.retry_backoff_max_seconds == 300.0
     assert settings.worker.retry_after_max_seconds == 86_400.0
@@ -99,7 +99,7 @@ def test_env_example_preserves_valid_defaults():
     assert settings.worker.batch_size == 10
     assert settings.worker.concurrency == 4
     assert settings.worker.max_delivery_attempts == 5
-    assert settings.worker.poll_interval_seconds == 2.0
+    assert settings.worker.poll_interval_seconds == 10.0
     assert settings.worker.delivery_timeout_seconds == 10.0
     assert settings.worker.shutdown_grace_seconds == 20.0
     assert settings.worker.delivery_max_response_bytes == 65_536

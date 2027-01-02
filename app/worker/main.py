@@ -8,6 +8,7 @@ import ssl
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,7 @@ from app.delivery.network_policy import (
 )
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
+from app.db.wakeup import WorkerListener
 from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
@@ -705,8 +707,6 @@ def run_worker() -> None:
     metrics_server = None
     health_server = None
 
-    metrics_server = start_worker_metrics_server()
-
     pool = ThreadPoolExecutor(
         max_workers=WORKER_CONCURRENCY,
         thread_name_prefix="relaygrid-delivery",
@@ -716,8 +716,12 @@ def run_worker() -> None:
     try:
         metrics_server = start_worker_metrics_server()
         health_server = start_worker_health_server()
-        with build_delivery_client() as client:
+        with (
+            build_delivery_client() as client,
+            closing(WorkerListener(_settings.database.url)) as listener,
+        ):
             telemetry.instrument_client(client)
+            listener.listen()
 
             while not stopping.is_set():
                 mark_worker_heartbeat()
@@ -765,7 +769,9 @@ def run_worker() -> None:
                 mark_worker_heartbeat()
 
                 if not claimed:
-                    stopping.wait(POLL_INTERVAL)
+                    listener.wait(stopping, POLL_INTERVAL)
+                    if not stopping.is_set():
+                        listener.listen()
 
     finally:
         pool.shutdown(wait=wait_for_pool, cancel_futures=True)
