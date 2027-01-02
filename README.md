@@ -381,7 +381,11 @@ explicitly set for local-only development (with `RELAYGRID_API_KEY` unset).
 `POST /webhooks/test` is disabled by default (returning `404`) and is enabled
 only when `ENABLE_TEST_WEBHOOK=true`. Local `compose.yaml` enables
 `ENABLE_TEST_WEBHOOK=true` so the default worker target works out of the box.
-This is single-key protection; tenant isolation and a production identity
+To rotate the key without downtime, list the old and new keys in
+`RELAYGRID_API_KEYS` (comma-separated) instead of `RELAYGRID_API_KEY`; any
+listed key is accepted. Setting both variables is rejected at startup. See
+[Rotating the API key](docs/deployment/production.md#rotating-the-api-key).
+This is shared-key protection; tenant isolation and a production identity
 system are not implemented. Configure browser origins with
 `RELAYGRID_CORS_ORIGINS` as a comma-separated list.
 Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
@@ -606,6 +610,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `DATABASE_HOST` / `DATABASE_PORT` | unset / `5432` | `1..65535` for port | Component DB connection |
 | `DATABASE_USER` / `DATABASE_NAME` | `relaygrid` / `relaygrid` | non-empty | Component DB connection |
 | `RELAYGRID_API_KEY` | unset (no auth) | optional string | API: single-key `X-API-Key` check on `/v1` |
+| `RELAYGRID_API_KEYS` | unset | comma-separated keys, no empty entries or duplicates; not together with `RELAYGRID_API_KEY` | API: any listed key passes the `X-API-Key` check (for key rotation) |
 | `RELAYGRID_CORS_ORIGINS` | `http://localhost:3000` | comma-separated origins | API browser origins |
 | `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | integer `>= 1024` | API ingestion size limit |
 | `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | `http://` or `https://` URL | Worker single delivery target |

@@ -447,7 +447,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
         settings = get_settings()
         return SystemInfo(
             version="0.2.0",
-            auth_enabled=bool(settings.api.api_key),
+            auth_enabled=bool(settings.api.api_keys),
             delivery_target_origin=sanitize_target_origin(settings.worker.delivery_url),
             max_delivery_attempts=settings.worker.max_delivery_attempts,
             delivery_timeout_seconds=settings.worker.delivery_timeout_seconds,
