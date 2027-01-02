@@ -15,6 +15,7 @@ if make_url(DATABASE_URL).get_backend_name() != "sqlite":
         pool_size=_db_settings.pool_size,
         max_overflow=_db_settings.max_overflow,
         pool_recycle=_db_settings.pool_recycle_seconds,
+        pool_timeout=_db_settings.pool_timeout_seconds,
     )
 
 
