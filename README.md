@@ -75,6 +75,7 @@ RelayGrid currently addresses these challenges through:
 - PostgreSQL event persistence with JSONB payloads.
 - Background delivery to one configured webhook URL, with persisted attempt history.
 - Retry scheduling, dead-letter status, processing leases, and concurrent worker claims.
+- Every outbound delivery carries an `Idempotency-Key` header set to the immutable event ID, stable across retries, for downstream duplicate detection (see [Delivery Semantics](docs/architecture/overview.md#delivery-semantics)).
 - Event listing, detail/attempt inspection, and replay endpoints.
 - Health and readiness endpoints, request IDs, structured logs, and generated OpenAPI docs.
 - [Operator commands](docs/deployment/production.md#operator-commands) that read the queue and release expired leases without the API.
