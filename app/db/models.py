@@ -2,6 +2,8 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
+    CHAR,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -126,11 +128,15 @@ class DeliveryAttempt(Base):
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     __table_args__ = (
+        UniqueConstraint("seq", name="uq_audit_logs_seq"),
         CheckConstraint(
             "action IN ('event.replayed', 'destination.created', 'destination.updated', "
             "'destination.deleted', 'secret.rotated', 'api_key.revoked')",
             name="ck_audit_logs_action",
         ),
+        CheckConstraint("seq > 0", name="ck_audit_logs_seq_positive"),
+        CheckConstraint("length(prev_hash) = 64", name="ck_audit_logs_prev_hash"),
+        CheckConstraint("length(entry_hash) = 64", name="ck_audit_logs_entry_hash"),
         Index("ix_audit_logs_occurred_at_id", text("occurred_at DESC"), "id"),
         Index("ix_audit_logs_resource", "resource_type", "resource_id"),
     )
@@ -145,3 +151,6 @@ class AuditLog(Base):
     audit_metadata = mapped_column(
         "metadata", JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict
     )
+    seq = mapped_column(BigInteger, nullable=False)
+    prev_hash = mapped_column(CHAR(64), nullable=False)
+    entry_hash = mapped_column(CHAR(64), nullable=False)

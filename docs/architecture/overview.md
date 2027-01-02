@@ -78,6 +78,19 @@ RelayGrid provides **at-least-once** HTTP delivery:
 - If a worker crashes after the destination accepts the request but before committing the delivery outcome, lease recovery will reclaim and resend the event.
 - Downstream webhook consumers must handle duplicate deliveries idempotently.
 
+## Hash-Chained Audit Log
+
+Migration `0008_audit_log_hash_chain.sql` upgrades `audit_logs` from silent rewrite rules to strict append-only enforcement with cryptographic tamper evidence:
+
+- **Serialized Gap-Free Sequencing:** Every inserted row receives a monotonically increasing `seq` (`1, 2, 3, ...`), `prev_hash` (`0`×64 for genesis), and `entry_hash` (`SHA-256` over canonical JSON of `{action, actor_id, id, metadata, occurred_at, prev_hash, request_id, resource_id, resource_type, seq}` with UTC microsecond ISO-8601 timestamps). On PostgreSQL, appends serialize on `pg_advisory_xact_lock(hashtext('relaygrid.audit_logs.chain:' || current_schema()))` inside the writing transaction so rollbacks leave no sequence gaps.
+- **Strict Append-Only Triggers:** Old silent `RULE` definitions are replaced by PL/pgSQL triggers (`BEFORE UPDATE OR DELETE` row-level and `BEFORE TRUNCATE` statement-level) that raise `integrity_constraint_violation`.
+- **Read-Only Verification:** `python -m app.db.verify_audit_log` walks `audit_logs` in ascending `seq` order and flags sequence gaps, broken `prev_hash` links, or recomputed `entry_hash` mismatches without printing raw `metadata`.
+
+### Threat Model: Tamper-Evidence vs. External Non-Repudiation
+
+- **What it guarantees (tamper-evidence):** Unauthorized modification, deletion, reordering, or gap insertion affecting individual, middle, or tail rows is deterministically detected by `verify_audit_log`.
+- **What it does not guarantee (external non-repudiation):** An adversary with full database superuser/owner control could drop triggers, truncate `audit_logs`, and rebuild a mathematically valid replacement chain from genesis unless chain heads are periodically anchored to an external signed checkpoint (e.g., WORM object storage or an external transparency log).
+
 ## Known Architectural Limits
 
 - Outbound delivery currently targets a single configured `DELIVERY_URL`; persistent multi-destination routing and HMAC signing are tracked in open roadmap issues (#9, #13).

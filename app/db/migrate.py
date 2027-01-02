@@ -202,6 +202,15 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
     if has_0001 and has_audit_logs and "0004_security_audit_log.sql" in available:
         adopted.add("0004_security_audit_log.sql")
     if (
+        has_audit_logs
+        and all(
+            _column_exists(connection, "audit_logs", column)
+            for column in ("seq", "prev_hash", "entry_hash")
+        )
+        and "0008_audit_log_hash_chain.sql" in available
+    ):
+        adopted.add("0008_audit_log_hash_chain.sql")
+    if (
         has_0001
         and _constraint_exists(connection, "events", "ck_events_timestamp_invariants")
         and _constraint_exists(connection, "delivery_attempts", "ck_delivery_attempts_timestamp_invariants")

@@ -1,10 +1,17 @@
+import os
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import event as sqlalchemy_event, func, select
+from sqlalchemy import create_engine, event as sqlalchemy_event, func, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
 
+from app.db.database import Base
 from app.db.models import AuditLog, Event
+from app.db.verify_audit_log import verify_audit_log_chain
 from app.receiver import main as receiver
 
 
@@ -103,6 +110,108 @@ def test_audit_log_supports_time_range_filters(client):
 
     assert response.status_code == 200
     assert response.json()["total"] == 1
+    item = response.json()["items"][0]
+    assert item["seq"] == 1
+    assert len(item["entry_hash"]) == 64
+
+
+def test_audit_log_rejects_naive_and_inverted_time_filters(client):
+    for param in ("occurred_after", "occurred_before"):
+        response = client.get(
+            "/v1/audit-logs",
+            params={param: "2026-01-01T00:00:00"},
+        )
+        assert response.status_code == 422
+        body = response.json()
+        assert "error" in body
+        assert body["error"]["code"] == "validation_error"
+
+    now = datetime.now(timezone.utc)
+    inverted = client.get(
+        "/v1/audit-logs",
+        params={
+            "occurred_after": (now + timedelta(minutes=5)).isoformat(),
+            "occurred_before": (now - timedelta(minutes=5)).isoformat(),
+        },
+    )
+    assert inverted.status_code == 422
+    body = inverted.json()
+    assert "error" in body
+    assert body["error"]["code"] == "validation_error"
+
+
+def test_audit_log_verifier_and_cli_detect_tampering(tmp_path):
+    db_path = tmp_path / "audit_cli.sqlite"
+    db_url = f"sqlite:///{db_path}"
+    engine = create_engine(db_url)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    secret_id = str(uuid4())
+    replayed_id = str(uuid4())
+    try:
+        with factory() as db:
+            db.add(
+                AuditLog(
+                    action="event.replayed",
+                    resource_type="event",
+                    resource_id=secret_id,
+                    request_id="req-cli-1",
+                    audit_metadata={
+                        "original_event_id": secret_id,
+                        "replayed_event_id": replayed_id,
+                    },
+                )
+            )
+            db.commit()
+            valid = verify_audit_log_chain(db)
+            assert valid.ok is True
+            assert valid.checked_count == 1
+            assert valid.failure is None
+
+        env = {**os.environ, "DATABASE_URL": db_url}
+        ok_run = subprocess.run(
+            [sys.executable, "-m", "app.db.verify_audit_log"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok_run.returncode == 0, ok_run.stderr
+        assert "audit_log_chain=ok checked=1" in ok_run.stdout
+
+        tampered_marker = str(uuid4())
+        with factory() as db:
+            row = db.scalar(select(AuditLog).where(AuditLog.seq == 1))
+            row.audit_metadata = {
+                "original_event_id": tampered_marker,
+                "replayed_event_id": replayed_id,
+            }
+            db.commit()
+            row_id = str(row.id)
+            bad = verify_audit_log_chain(db)
+            assert bad.ok is False
+            assert bad.failure is not None
+            assert bad.failure.reason == "entry_hash_mismatch"
+            assert bad.failure.seq == 1
+            assert bad.failure.id == row_id
+            assert tampered_marker not in repr(bad)
+
+        bad_run = subprocess.run(
+            [sys.executable, "-m", "app.db.verify_audit_log"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_run.returncode == 1
+        assert "audit_log_chain=failed" in bad_run.stdout
+        assert "reason=entry_hash_mismatch" in bad_run.stdout
+        assert "seq=1" in bad_run.stdout
+        assert f"id={row_id}" in bad_run.stdout
+        assert tampered_marker not in bad_run.stdout
+        assert replayed_id not in bad_run.stdout
+    finally:
+        engine.dispose()
 
 
 def test_audit_metadata_helper_rejects_unapproved_fields():

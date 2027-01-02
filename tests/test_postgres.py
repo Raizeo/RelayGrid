@@ -25,6 +25,7 @@ from app.db.models import (
     EventSchemaActivation,
     EventSchemaVersion,
 )
+from app.db.verify_audit_log import GENESIS_HASH, verify_audit_log_chain
 from app.receiver import main as receiver
 from app.receiver import schema_api
 from app.worker import main as worker
@@ -87,7 +88,11 @@ def test_migrated_tables_match_the_models(postgres):
 def test_audit_log_indexes_and_immutability(postgres):
     engine = postgres.kw["bind"]
     indexes = {index["name"] for index in inspect(engine).get_indexes("audit_logs")}
-    assert indexes == {"ix_audit_logs_occurred_at_id", "ix_audit_logs_resource"}
+    assert indexes == {
+        "ix_audit_logs_occurred_at_id",
+        "ix_audit_logs_resource",
+        "uq_audit_logs_seq",
+    }
 
     with postgres() as db:
         original_id = uuid4()
@@ -106,21 +111,29 @@ def test_audit_log_indexes_and_immutability(postgres):
         db.commit()
         record_id = record.id
 
-    with engine.begin() as connection:
-        updated = connection.execute(
-            text("UPDATE audit_logs SET resource_id = 'changed' WHERE id = :id"),
-            {"id": record_id},
-        )
-        deleted = connection.execute(
-            text("DELETE FROM audit_logs WHERE id = :id"),
-            {"id": record_id},
-        )
-        stored = connection.execute(
-            text("SELECT resource_id FROM audit_logs WHERE id = :id"), {"id": record_id}
-        ).scalar_one()
+    with pytest.raises(IntegrityError, match="audit_logs is append-only"):
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE audit_logs SET resource_id = 'changed' WHERE id = :id"),
+                {"id": record_id},
+            )
 
-    assert updated.rowcount == 0
-    assert deleted.rowcount == 0
+    with pytest.raises(IntegrityError, match="audit_logs is append-only"):
+        with engine.begin() as connection:
+            connection.execute(
+                text("DELETE FROM audit_logs WHERE id = :id"),
+                {"id": record_id},
+            )
+
+    with pytest.raises(IntegrityError, match="audit_logs is append-only"):
+        with engine.begin() as connection:
+            connection.execute(text("TRUNCATE TABLE audit_logs"))
+
+    with engine.connect() as connection:
+        stored = connection.execute(
+            text("SELECT resource_id FROM audit_logs WHERE id = :id"),
+            {"id": record_id},
+        ).scalar_one()
     assert stored == str(original_id)
 
     with pytest.raises(IntegrityError):
@@ -803,7 +816,10 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == [
+        "0007_event_schema_registry.sql",
+        "0008_audit_log_hash_chain.sql",
+    ]
 
     with engine.connect() as connection:
         row = connection.execute(
@@ -943,3 +959,260 @@ def test_duplicate_delivery_crash_window_against_real_destination(postgres, monk
         server.server_close()
         server_thread.join(timeout=5)
         assert not server_thread.is_alive()
+
+
+def test_audit_log_concurrent_replays_produce_linear_hash_chain(postgres):
+    original_id = next(iter(add_events(postgres, 1)))
+    worker_count = 8
+    start = Barrier(worker_count)
+
+    def replay(idx):
+        response = Response(status_code=202)
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": f"/v1/events/{original_id}/replay",
+                "headers": [(b"x-request-id", f"concurrent-replay-{idx}".encode())],
+            }
+        )
+        start.wait(10)
+        with postgres() as db:
+            stored = receiver.replay_event(
+                original_id, request, response, db, None, None
+            )
+            return stored.id
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        replayed_ids = list(pool.map(replay, range(worker_count)))
+
+    assert len(set(replayed_ids)) == worker_count
+    with postgres() as db:
+        rows = db.scalars(select(AuditLog).order_by(AuditLog.seq.asc())).all()
+        assert [row.seq for row in rows] == list(range(1, worker_count + 1))
+        prev_hashes = [row.prev_hash for row in rows]
+        assert prev_hashes[0] == GENESIS_HASH
+        assert prev_hashes[1:] == [row.entry_hash for row in rows[:-1]]
+        assert len(set(prev_hashes)) == worker_count
+        result = verify_audit_log_chain(db)
+        assert result.ok is True
+        assert result.checked_count == worker_count
+        assert result.failure is None
+
+
+def test_audit_log_verifier_detects_modified_row(postgres):
+    original_id = next(iter(add_events(postgres, 1)))
+    for idx in range(3):
+        with postgres() as db:
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": f"/v1/events/{original_id}/replay",
+                    "headers": [(b"x-request-id", f"mod-{idx}".encode())],
+                }
+            )
+            receiver.replay_event(
+                original_id, request, Response(status_code=202), db, None, None
+            )
+
+    with postgres() as db:
+        target = db.scalar(select(AuditLog).where(AuditLog.seq == 2))
+        target_id = str(target.id)
+
+    tampered_event_id = str(uuid4())
+    engine = postgres.kw["bind"]
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE audit_logs DISABLE TRIGGER audit_logs_no_update_delete")
+        )
+        try:
+            conn.execute(
+                text(
+                    "UPDATE audit_logs "
+                    "SET metadata = jsonb_set(metadata, '{original_event_id}', "
+                    "to_jsonb(CAST(:tampered AS text))) "
+                    "WHERE seq = 2"
+                ),
+                {"tampered": tampered_event_id},
+            )
+        finally:
+            conn.execute(
+                text(
+                    "ALTER TABLE audit_logs ENABLE TRIGGER audit_logs_no_update_delete"
+                )
+            )
+
+    with postgres() as db:
+        result = verify_audit_log_chain(db)
+    assert result.ok is False
+    assert result.failure is not None
+    assert result.failure.reason == "entry_hash_mismatch"
+    assert result.failure.seq == 2
+    assert result.failure.id == target_id
+    assert tampered_event_id not in repr(result)
+
+
+def test_audit_log_verifier_detects_deleted_middle_row(postgres):
+    original_id = next(iter(add_events(postgres, 1)))
+    for idx in range(3):
+        with postgres() as db:
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": f"/v1/events/{original_id}/replay",
+                    "headers": [(b"x-request-id", f"del-{idx}".encode())],
+                }
+            )
+            receiver.replay_event(
+                original_id, request, Response(status_code=202), db, None, None
+            )
+
+    with postgres() as db:
+        row3_id = str(db.scalar(select(AuditLog).where(AuditLog.seq == 3)).id)
+
+    engine = postgres.kw["bind"]
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE audit_logs DISABLE TRIGGER audit_logs_no_update_delete")
+        )
+        try:
+            conn.execute(text("DELETE FROM audit_logs WHERE seq = 2"))
+        finally:
+            conn.execute(
+                text(
+                    "ALTER TABLE audit_logs ENABLE TRIGGER audit_logs_no_update_delete"
+                )
+            )
+
+    with postgres() as db:
+        result = verify_audit_log_chain(db)
+    assert result.ok is False
+    assert result.failure is not None
+    assert result.failure.reason == "sequence_gap"
+    assert result.failure.seq == 3
+    assert result.failure.id == row3_id
+
+
+def test_migration_0008_backfills_legacy_audit_rows_and_chains_new_appends(
+    postgres_url, migrate, tmp_path
+):
+    migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
+    pre_dir = tmp_path / "pre_0008"
+    pre_dir.mkdir()
+    for path in sorted(migrations_dir.glob("*.sql")):
+        if path.name < "0008":
+            (pre_dir / path.name).write_text(
+                path.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+    migrate(migration_dir=pre_dir)
+
+    t1 = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 1, 12, 0, 1, 654321, tzinfo=timezone.utc)
+    t3 = datetime(2026, 1, 1, 12, 0, 2, 0, tzinfo=timezone.utc)
+    id_a, id_b = sorted([uuid4(), uuid4()])
+    orig_1, replay_1 = uuid4(), uuid4()
+    orig_2, replay_2 = uuid4(), uuid4()
+
+    engine = create_engine(postgres_url)
+    try:
+        with engine.begin() as conn:
+            insert_sql = text(
+                "INSERT INTO audit_logs "
+                "(id, occurred_at, action, resource_type, resource_id, "
+                "actor_id, request_id, metadata) "
+                "VALUES (:id, :occurred_at, :action, :resource_type, :resource_id, "
+                ":actor_id, :request_id, CAST(:metadata AS jsonb))"
+            )
+            conn.execute(
+                insert_sql,
+                [
+                    {
+                        "id": uuid4(),
+                        "occurred_at": t1,
+                        "action": "event.replayed",
+                        "resource_type": "event",
+                        "resource_id": str(orig_1),
+                        "actor_id": None,
+                        "request_id": "legacy-req-1",
+                        "metadata": json.dumps(
+                            {
+                                "replayed_event_id": str(replay_1),
+                                "original_event_id": str(orig_1),
+                            }
+                        ),
+                    },
+                    {
+                        "id": uuid4(),
+                        "occurred_at": t2,
+                        "action": "event.replayed",
+                        "resource_type": "event",
+                        "resource_id": str(orig_2),
+                        "actor_id": "legacy-admin",
+                        "request_id": None,
+                        "metadata": json.dumps(
+                            {
+                                "original_event_id": str(orig_2),
+                                "replayed_event_id": str(replay_2),
+                            }
+                        ),
+                    },
+                    {
+                        "id": id_b,
+                        "occurred_at": t3,
+                        "action": "destination.created",
+                        "resource_type": "destination",
+                        "resource_id": "dest-b",
+                        "actor_id": None,
+                        "request_id": None,
+                        "metadata": "{}",
+                    },
+                    {
+                        "id": id_a,
+                        "occurred_at": t3,
+                        "action": "secret.rotated",
+                        "resource_type": "secret",
+                        "resource_id": "sec-a",
+                        "actor_id": None,
+                        "request_id": "legacy-req-4",
+                        "metadata": "{}",
+                    },
+                ],
+            )
+
+        assert migrate(migration_dir=migrations_dir) == [
+            "0008_audit_log_hash_chain.sql"
+        ]
+
+        factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        with factory() as db:
+            rows = db.scalars(select(AuditLog).order_by(AuditLog.seq.asc())).all()
+            assert [row.seq for row in rows] == [1, 2, 3, 4]
+            assert rows[0].prev_hash == GENESIS_HASH
+            assert [rows[2].id, rows[3].id] == [id_a, id_b]
+            backfilled = verify_audit_log_chain(db)
+            assert backfilled.ok is True
+            assert backfilled.checked_count == 4
+
+            new_orig, new_replay = uuid4(), uuid4()
+            db.add(
+                AuditLog(
+                    action="event.replayed",
+                    resource_type="event",
+                    resource_id=str(new_orig),
+                    request_id="post-0008-append",
+                    audit_metadata={
+                        "original_event_id": str(new_orig),
+                        "replayed_event_id": str(new_replay),
+                    },
+                )
+            )
+            db.commit()
+
+        with factory() as db:
+            after_append = verify_audit_log_chain(db)
+            assert after_append.ok is True
+            assert after_append.checked_count == 5
+    finally:
+        engine.dispose()
