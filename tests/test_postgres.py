@@ -220,7 +220,7 @@ def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres
             {"id": uuid4()},
         )
 
-    assert migrate() == ["0008_delivery_ordering.sql", "0009_destination_ordered_work.sql"]
+    assert migrate() == ["0008_delivery_ordering.sql", "0009_destination_ordered_work.sql", "0010_destination_revisions.sql"]
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
         assert versions == migration_versions()
@@ -847,7 +847,7 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql", "0008_delivery_ordering.sql", "0009_destination_ordered_work.sql"]
+    assert migrate() == ["0007_event_schema_registry.sql", "0008_delivery_ordering.sql", "0009_destination_ordered_work.sql", "0010_destination_revisions.sql"]
 
     with engine.connect() as connection:
         row = connection.execute(

@@ -137,6 +137,27 @@ class Destination(Base):
     name = mapped_column(String(255), nullable=False)
     url = mapped_column(Text, nullable=False)
     enabled = mapped_column(Boolean, nullable=False, default=True)
+    active_revision_id = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("destination_revisions.id", use_alter=True), nullable=True
+    )
+    created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class DestinationRevision(Base):
+    __tablename__ = "destination_revisions"
+    __table_args__ = (UniqueConstraint("destination_id", "revision"),)
+
+    id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    destination_id = mapped_column(Uuid(as_uuid=True), ForeignKey("destinations.id", ondelete="CASCADE"), nullable=False, index=True)
+    revision = mapped_column(Integer, nullable=False)
+    name = mapped_column(String(255), nullable=False)
+    url = mapped_column(Text, nullable=False)
+    enabled = mapped_column(Boolean, nullable=False)
+    headers = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict)
+    max_attempts = mapped_column(Integer, nullable=False)
+    retry_backoff_base_seconds = mapped_column(Integer, nullable=False, default=2)
+    retry_backoff_max_seconds = mapped_column(Integer, nullable=False, default=300)
+    signing_key_version = mapped_column(String(128), nullable=True)
     created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -165,6 +186,12 @@ class DestinationDelivery(Base):
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_id = mapped_column(Uuid(as_uuid=True), ForeignKey("events.id", ondelete="CASCADE"), nullable=False)
     destination_id = mapped_column(Uuid(as_uuid=True), ForeignKey("destinations.id"), nullable=False)
+    destination_revision_id = mapped_column(Uuid(as_uuid=True), ForeignKey("destination_revisions.id"), nullable=True)
+    headers_snapshot = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict)
+    max_attempts_snapshot = mapped_column(Integer, nullable=False, default=5)
+    retry_backoff_base_snapshot = mapped_column(Integer, nullable=False, default=2)
+    retry_backoff_max_snapshot = mapped_column(Integer, nullable=False, default=300)
+    signing_key_version = mapped_column(String(128), nullable=True)
     target_url = mapped_column(Text, nullable=False)
     ordering_key = mapped_column(String(255), nullable=True)
     ordering_position = mapped_column(BigInteger, nullable=True)

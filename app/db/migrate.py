@@ -254,10 +254,9 @@ def migrate(migration_dir: Path | None = None, dsn: str | None = None) -> list[s
                 if migration.name in recorded:
                     continue
                 sql = migration.read_text(encoding="utf-8")
-                statements = split_statements(sql)
                 with connection.transaction():
-                    for statement in statements:
-                        connection.execute(statement)
+                    # Let PostgreSQL parse function bodies and quoted semicolons.
+                    connection.execute(sql, prepare=False)
                     connection.execute(
                         "INSERT INTO schema_migrations (version) VALUES (%s)",
                         (migration.name,),

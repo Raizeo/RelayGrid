@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import logging
 import json
+import os
 import random
 import signal
 import threading
@@ -26,7 +27,7 @@ from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
 from app.db.database import SessionLocal
-from app.db.models import DeliveryAttempt, Event, DestinationDelivery, DestinationAttempt
+from app.db.models import DeliveryAttempt, Event, DestinationDelivery, DestinationAttempt, Destination
 from app.metrics import (
     STALE_LEASE_REJECTIONS,
     DELIVERY_ATTEMPTS_TOTAL,
@@ -141,6 +142,21 @@ def _db_now(db) -> datetime:
 def retry_delay(attempt_number: int, rng: random.Random | None = None) -> float:
     upper = min(BACKOFF_MAX, BACKOFF_BASE * (2 ** max(0, attempt_number - 1)))
     return (rng or random).uniform(upper * 0.5, upper)
+
+
+def work_max_attempts(work) -> int:
+    return work.max_attempts_snapshot if isinstance(work, DestinationDelivery) else MAX_ATTEMPTS
+
+
+def destination_signing_secret(version: str | None) -> str | None:
+    if version is None:
+        return None
+    try:
+        keys = json.loads(os.getenv("DELIVERY_SIGNING_SECRETS_JSON", "{}"))
+    except (TypeError, ValueError):
+        return None
+    secret = keys.get(version) if isinstance(keys, dict) else None
+    return secret if isinstance(secret, str) and secret else None
 
 
 def refresh_queue_metrics(*, force: bool = False) -> bool:
@@ -289,7 +305,7 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None, *, 
                     )
                     interrupted_count += 1
 
-            if event.attempts >= MAX_ATTEMPTS:
+            if event.attempts >= (event.max_attempts_snapshot if work_model is DestinationDelivery else MAX_ATTEMPTS):
                 event.status = "failed"
                 event.last_error = event.last_error or "Maximum delivery attempts exhausted after worker interruption"
                 event.error_code = DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
@@ -475,6 +491,12 @@ def send_and_record(
             reject_stale_lease(event_id, attempt_id, "pre_send")
             return None
         target_url = work.target_url if work_model is DestinationDelivery else DELIVERY_URL
+        destination_headers = dict(work.headers_snapshot or {}) if work_model is DestinationDelivery else {}
+        signing_secret = destination_signing_secret(work.signing_key_version) if work_model is DestinationDelivery else DELIVERY_SIGNING_SECRET
+        max_attempts = work_max_attempts(work)
+        disabled = work_model is DestinationDelivery and not db.get(Destination, work.destination_id).enabled
+        retry_base = work.retry_backoff_base_snapshot if work_model is DestinationDelivery else BACKOFF_BASE
+        retry_max = work.retry_backoff_max_snapshot if work_model is DestinationDelivery else BACKOFF_MAX
     owns_client = client is None
     client = client or build_delivery_client()
     started = time.monotonic()
@@ -485,11 +507,21 @@ def send_and_record(
     retryable = True
 
     body = serialize_envelope(envelope)
-    headers = {"Content-Type": "application/json"}
-    if DELIVERY_SIGNING_SECRET:
-        headers[SIGNATURE_HEADER] = sign_body(body, DELIVERY_SIGNING_SECRET)
+    headers = {"Content-Type": "application/json", **destination_headers}
+    if disabled:
+        error = "Destination is disabled"
+        error_code = DeliveryErrorCode.HTTP_4XX_CLIENT
+        retryable = False
+    elif work_model is DestinationDelivery and work.signing_key_version and signing_secret is None:
+        error = "Signing key version is unavailable or revoked"
+        error_code = DeliveryErrorCode.HTTP_4XX_CLIENT
+        retryable = False
+    elif signing_secret:
+        headers[SIGNATURE_HEADER] = sign_body(body, signing_secret)
 
     try:
+        if error is not None:
+            raise SSRFBlockedError(error)
         with client.stream("POST", target_url, content=body, headers=headers) as response:
             response_status = response.status_code
             error_code = classify_delivery_failure(status_code=response_status)
@@ -502,8 +534,9 @@ def send_and_record(
                     retry_after_header = response.headers.get("Retry-After")
             _drain_response(response, DELIVERY_MAX_RESPONSE_BYTES)
     except SSRFBlockedError as exc:
-        error = str(exc)
-        error_code = classify_delivery_failure(error=exc)
+        if error is None:
+            error = str(exc)
+            error_code = classify_delivery_failure(error=exc)
         retryable = False
     except httpx.InvalidURL as exc:
         error = "Invalid destination URL"
@@ -543,9 +576,13 @@ def send_and_record(
             event.error_code = None
             event.delivered_at = now
             event.next_attempt_at = None
-        elif retryable and event.attempts < MAX_ATTEMPTS:
+        elif retryable and event.attempts < max_attempts:
             outcome = "retry_scheduled"
-            delay = retry_delay(event.attempts)
+            if work_model is DestinationDelivery:
+                upper = min(retry_max, retry_base * (2 ** max(0, event.attempts - 1)))
+                delay = random.uniform(upper * 0.5, upper)
+            else:
+                delay = retry_delay(event.attempts)
             retry_at = now + timedelta(seconds=delay)
             upstream_retry_at = parse_retry_after(retry_after_header, now)
             if upstream_retry_at is not None and upstream_retry_at > retry_at:
@@ -562,7 +599,7 @@ def send_and_record(
             event.status = "failed"
             event.error_code = (
                 DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
-                if retryable and event.attempts >= MAX_ATTEMPTS
+                if retryable and event.attempts >= max_attempts
                 else error_code
             )
             event.next_attempt_at = None

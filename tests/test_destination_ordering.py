@@ -6,11 +6,13 @@ from uuid import UUID
 import httpx
 import pytest
 from fastapi import Response
+from fastapi import HTTPException
 from sqlalchemy import select
 from starlette.requests import Request
 
-from app.db.models import Destination, DestinationDelivery, DestinationAttempt
+from app.db.models import Destination, DestinationDelivery, DestinationAttempt, DestinationRevision
 from app.receiver import main as receiver
+from app.receiver.destination_api import DestinationBody, add_revision
 from app.worker import main as worker
 
 MODELS = dict(work_model=DestinationDelivery, attempt_model=DestinationAttempt)
@@ -96,8 +98,65 @@ def test_destination_registration_validation_and_disable(client):
     created = client.post("/v1/destinations", json={"name": "public", "url": "https://8.8.8.8"})
     assert created.status_code == 201
     identity = created.json()["id"]
-    assert client.put(f"/v1/destinations/{identity}", json={"name": "public", "url": "https://8.8.8.8", "enabled": False}).status_code == 200
+    assert client.put(f"/v1/destinations/{identity}", json={"name": "public", "url": "https://8.8.8.8", "enabled": False, "expected_revision": 1}).status_code == 200
     assert client.post("/v1/events", json={"event_type": "test", "payload": {}, "destination_ids": [identity]}).status_code == 422
+
+
+def test_destination_revision_snapshots_and_rollback(client, database):
+    created = client.post("/v1/destinations", json={"name": "v1", "url": "https://8.8.8.8/v1"})
+    destination_id = created.json()["id"]
+    assert created.status_code == 201
+    assert client.post("/v1/events", json={"event_type": "test", "payload": {}, "destination_ids": [destination_id]}).status_code == 202
+    updated = client.put(f"/v1/destinations/{destination_id}", json={
+        "name": "v2", "url": "https://8.8.8.8/v2", "headers": {"X-Region": "west"},
+        "max_attempts": 3, "signing_key_version": "key-v2", "expected_revision": 1,
+    })
+    assert updated.status_code == 200
+    assert client.put(f"/v1/destinations/{destination_id}", json={
+        "name": "stale", "url": "https://8.8.8.8/stale", "expected_revision": 1,
+    }).status_code == 409
+    with database() as db:
+        queued = db.scalar(select(DestinationDelivery).order_by(DestinationDelivery.created_at))
+        assert queued.target_url == "https://8.8.8.8/v1"
+        assert queued.destination_revision_id is not None
+        assert queued.max_attempts_snapshot == 5
+    history = client.get(f"/v1/destinations/{destination_id}/revisions")
+    assert history.status_code == 200
+    assert [row["revision"] for row in history.json()] == [2, 1]
+    assert "secret" not in history.text.lower()
+    activated = client.post(f"/v1/destinations/{destination_id}/revisions/1/activate", json={"expected_revision": 2})
+    assert activated.status_code == 200
+    with database() as db:
+        rows = db.scalars(select(DestinationRevision).where(DestinationRevision.destination_id == UUID(destination_id))).all()
+        assert len(rows) == 3
+        assert rows[-1].url == "https://8.8.8.8/v1"
+
+
+@pytest.mark.postgres
+def test_concurrent_destination_updates_reject_stale_revision(postgres):
+    destination_id = UUID(destinations(postgres)[0])
+    accept(postgres, [str(destination_id)])
+    start = Barrier(2)
+
+    def update(url):
+        start.wait(10)
+        try:
+            with postgres() as db:
+                destination = db.scalar(select(Destination).where(Destination.id == destination_id).with_for_update())
+                add_revision(db, destination, DestinationBody(name="updated", url=url, expected_revision=1))
+                db.commit()
+                return 200
+        except HTTPException as exc:
+            return exc.status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        statuses = list(pool.map(update, ("https://8.8.8.8/a", "https://8.8.8.8/b")))
+    assert sorted(statuses) == [200, 409]
+    with postgres() as db:
+        assert db.scalar(select(DestinationRevision.revision).where(
+            DestinationRevision.destination_id == destination_id,
+            DestinationRevision.revision == 2,
+        )) == 2
 
 
 @pytest.mark.postgres
