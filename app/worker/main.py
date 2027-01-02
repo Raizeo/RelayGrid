@@ -4,6 +4,7 @@ import logging
 import json
 import random
 import signal
+import ssl
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -22,7 +23,13 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
-from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
+from app.delivery.network_policy import (
+    NetworkPolicy,
+    NetworkPolicyError,
+    SSRFBlockedError,
+    SSRFProtectedTransport,
+    build_delivery_ssl_context,
+)
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
@@ -37,13 +44,17 @@ from app.metrics import (
     WORKER_DELIVERY_ERRORS_TOTAL,
     metrics_enabled,
 )
-from app.settings import get_settings
+from app.settings import SettingsError, get_settings
 
 _settings = get_settings()
 _worker_settings = _settings.worker
 
 DELIVERY_URL = _worker_settings.delivery_url
 DELIVERY_SIGNING_SECRET = _worker_settings.delivery_signing_secret
+DELIVERY_CA_BUNDLE_PATH = _worker_settings.delivery_ca_bundle_path
+DELIVERY_CLIENT_CERT_PATH = _worker_settings.delivery_client_cert_path
+DELIVERY_CLIENT_KEY_PATH = _worker_settings.delivery_client_key_path
+DELIVERY_CLIENT_KEY_PASSWORD = _worker_settings.delivery_client_key_password
 SIGNATURE_HEADER = "X-RelayGrid-Signature-V1"
 ALLOW_INSECURE_HTTP_DESTINATIONS = _worker_settings.allow_insecure_http_destinations
 DELIVERY_ALLOWED_HOSTS = _worker_settings.delivery_allowed_hosts
@@ -84,6 +95,8 @@ class JsonFormatter(logging.Formatter):
             "error",
             "delivery_url",
             "signing_enabled",
+            "custom_ca_enabled",
+            "tls_client_cert_enabled",
             "max_attempts",
             "concurrency",
             "signal",
@@ -404,9 +417,36 @@ def build_network_policy() -> NetworkPolicy:
     )
 
 
-def build_delivery_client(policy: NetworkPolicy | None = None) -> httpx.Client:
-    transport = SSRFProtectedTransport(policy=policy or build_network_policy())
-    return httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False, transport=transport)
+def build_ssl_context() -> ssl.SSLContext | None:
+    """Build the worker's outbound TLS context, failing closed on misconfiguration."""
+    try:
+        return build_delivery_ssl_context(
+            ca_bundle_path=DELIVERY_CA_BUNDLE_PATH,
+            client_cert_path=DELIVERY_CLIENT_CERT_PATH,
+            client_key_path=DELIVERY_CLIENT_KEY_PATH,
+            client_key_password=DELIVERY_CLIENT_KEY_PASSWORD,
+        )
+    except NetworkPolicyError as exc:
+        raise SettingsError(str(exc)) from None
+
+
+def build_delivery_client(
+    policy: NetworkPolicy | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+) -> httpx.Client:
+    active_ssl_context = build_ssl_context() if ssl_context is None else ssl_context
+    verify: ssl.SSLContext | bool = (
+        True if active_ssl_context is None else active_ssl_context
+    )
+    transport = SSRFProtectedTransport(
+        policy=policy or build_network_policy(),
+        verify=verify,
+    )
+    return httpx.Client(
+        timeout=DELIVERY_TIMEOUT,
+        follow_redirects=False,
+        transport=transport,
+    )
 
 
 def serialize_envelope(envelope: dict[str, Any]) -> bytes:
@@ -649,7 +689,17 @@ def _drain_futures(pool: ThreadPoolExecutor, futures: list[Future[Any]]) -> bool
 def run_worker() -> None:
     logger.info(
         "worker_started",
-        extra={"delivery_url": DELIVERY_URL, "signing_enabled": DELIVERY_SIGNING_SECRET is not None, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
+        extra={
+            "delivery_url": DELIVERY_URL,
+            "signing_enabled": DELIVERY_SIGNING_SECRET is not None,
+            "custom_ca_enabled": DELIVERY_CA_BUNDLE_PATH is not None,
+            "tls_client_cert_enabled": (
+                DELIVERY_CLIENT_CERT_PATH is not None
+                and DELIVERY_CLIENT_KEY_PATH is not None
+            ),
+            "max_attempts": MAX_ATTEMPTS,
+            "concurrency": WORKER_CONCURRENCY,
+        },
     )
     mark_worker_heartbeat()
     metrics_server = None

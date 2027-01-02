@@ -77,6 +77,7 @@ RelayGrid currently addresses these challenges through:
 - Retry scheduling, dead-letter status, processing leases, and concurrent worker claims.
 - Event listing, detail/attempt inspection, and replay endpoints.
 - Health and readiness endpoints, request IDs, structured logs, and generated OpenAPI docs.
+- [Operator commands](docs/deployment/production.md#operator-commands) that read the queue and release expired leases without the API.
 
 Tenant isolation, persisted destination management, and delivery metrics are planned or under development; see [ROADMAP.md](ROADMAP.md). Optional OpenTelemetry tracing is implemented (see [Tracing](#tracing)). Delivery is at least once, not exactly once.
 

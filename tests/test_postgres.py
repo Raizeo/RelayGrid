@@ -676,7 +676,11 @@ def test_migration_0005_succeeds_with_consistent_existing_records(postgres_url, 
                 {"id": uuid4(), "eid": event_id, "started": now, "completed": now + timedelta(seconds=1)},
             )
 
-        assert migrate(migration_dir=migrations_dir) == ["0005_timestamp_invariants.sql"]
+        assert migrate(migration_dir=migrations_dir) == [
+            "0005_payload_digest.sql",
+            "0005_replay_idempotency.sql",
+            "0005_timestamp_invariants.sql",
+        ]
         with engine.connect() as conn:
             constraints = {
                 row[0]
