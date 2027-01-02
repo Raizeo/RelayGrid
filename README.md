@@ -190,7 +190,7 @@ Repeating the same `Idempotency-Key` (valid format: `[A-Za-z0-9._:-]{1,255}`) re
 curl -s http://127.0.0.1:8001/v1/events/550e8400-e29b-41d4-a716-446655440000/attempts
 ```
 
-Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_number`:
+Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_number ASC`, bounded by `limit` (default `100`, max `500`) and `offset` (default `0`), with the total attempt count in the `X-Total-Count` response header:
 
 ```json
 [
@@ -359,7 +359,7 @@ constraints locks `events` while PostgreSQL checks the existing rows.
 | `GET` | `/ready` | Check that the database and event schema are available |
 | `GET` | `/v1/events?limit=50&offset=0` | List newest events; supports `status` and `event_type` filters |
 | `GET` | `/v1/events/{event_id}` | Inspect an event and its payload |
-| `GET` | `/v1/events/{event_id}/attempts` | Inspect delivery attempt history |
+| `GET` | `/v1/events/{event_id}/attempts?limit=100&offset=0` | Inspect paginated delivery attempt history (`attempt_number ASC`, max `500`, `X-Total-Count` header) |
 | `POST` | `/v1/events/{event_id}/replay` | Create a new event using the original type and payload |
 | `GET` | `/v1/audit-logs` | Read security audit entries with bounded pagination and filters |
 
@@ -528,8 +528,10 @@ and `max_attempts_exhausted`. Write and connection-pool timeouts map to
 `error.code = "not_found"` and `error.message = "Event not found"`.
 
 `GET /v1/events/{event_id}/attempts` returns `200` with a JSON array of
-delivery attempts in attempt order (an empty array before the first
-attempt), for example after one failed delivery that will be retried:
+delivery attempts ordered by `attempt_number ASC` (an empty array before the
+first attempt), supporting `limit` (default `100`, max `500`) and `offset`
+(default `0`) with the full count exposed in the `X-Total-Count` header, for
+example after one failed delivery that will be retried:
 
 ```json
 [

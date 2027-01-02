@@ -22,6 +22,7 @@ from app.db.database import get_db
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import metrics_enabled
 from app.receiver.errors import ErrorEnvelope
+from app.receiver.params import normalize_utc_timestamp
 from app.settings import get_settings
 
 RangeKey = Literal["24h", "7d", "30d"]
@@ -152,26 +153,68 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
         responses={401: {"model": ErrorEnvelope}},
     )
 
-    @router.get("/attempts", response_model=ConsoleAttemptPage)
+    @router.get(
+        "/attempts",
+        response_model=ConsoleAttemptPage,
+        responses={422: {"model": ErrorEnvelope}},
+    )
     def list_all_attempts(
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
         status: Literal["processing", "delivered", "retry_scheduled", "failed", "interrupted"] | None = None,
+        event_id: UUID | None = None,
+        event_type: str | None = Query(default=None, min_length=1, max_length=255),
+        error_code: DeliveryErrorCode | None = None,
+        started_after: datetime | None = None,
+        started_before: datetime | None = None,
         cursor: str | None = Query(default=None),
         db: Session = Depends(get_db),
         _: None = Depends(auth_dependency),
     ):
+        started_after = normalize_utc_timestamp(started_after, "started_after")
+        started_before = normalize_utc_timestamp(started_before, "started_before")
+        if started_after is not None and started_before is not None and started_after > started_before:
+            raise HTTPException(
+                status_code=422,
+                detail=[
+                    {
+                        "type": "value_error",
+                        "loc": ["query"],
+                        "msg": "started_after must not be later than started_before",
+                    }
+                ],
+            )
+
+        current_filters = {
+            "status": status,
+            "event_id": str(event_id) if event_id is not None else None,
+            "event_type": event_type,
+            "error_code": error_code.value if error_code is not None else None,
+            "started_after": started_after.isoformat() if started_after is not None else None,
+            "started_before": started_before.isoformat() if started_before is not None else None,
+        }
+
         def _decode(tok):
             try:
                 padded = tok + "=" * (-len(tok) % 4)
                 raw = base64.urlsafe_b64decode(padded.encode())
                 val = json.loads(raw)
             except Exception as exc:
-                raise HTTPException(status_code=422, detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}]) from exc
+                raise HTTPException(
+                    status_code=422,
+                    detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+                ) from exc
             if not isinstance(val, dict) or val.get("v") != 1:
-                raise HTTPException(status_code=422, detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}])
-            if val.get("status") != status:
-                raise HTTPException(status_code=422, detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Cursor does not match filters"}])
+                raise HTTPException(
+                    status_code=422,
+                    detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+                )
+            cursor_filters = val.get("filters")
+            if not isinstance(cursor_filters, dict) or cursor_filters != current_filters:
+                raise HTTPException(
+                    status_code=422,
+                    detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Cursor does not match filters"}],
+                )
             return val
 
         cursor_payload = _decode(cursor) if cursor is not None else None
@@ -183,22 +226,49 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
         if status:
             query = query.where(DeliveryAttempt.status == status)
             count_query = count_query.where(DeliveryAttempt.status == status)
+        if event_id is not None:
+            query = query.where(DeliveryAttempt.event_id == event_id)
+            count_query = count_query.where(DeliveryAttempt.event_id == event_id)
+        if event_type is not None:
+            query = query.where(Event.event_type == event_type)
+            count_query = count_query.join(Event, DeliveryAttempt.event_id == Event.id).where(
+                Event.event_type == event_type
+            )
+        if error_code is not None:
+            query = query.where(DeliveryAttempt.error_code == error_code.value)
+            count_query = count_query.where(DeliveryAttempt.error_code == error_code.value)
+        if started_after is not None:
+            query = query.where(DeliveryAttempt.started_at >= started_after)
+            count_query = count_query.where(DeliveryAttempt.started_at >= started_after)
+        if started_before is not None:
+            query = query.where(DeliveryAttempt.started_at <= started_before)
+            count_query = count_query.where(DeliveryAttempt.started_at <= started_before)
 
         if cursor_payload is not None:
             last = cursor_payload.get("last")
             if not isinstance(last, dict):
-                raise HTTPException(status_code=422, detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}])
+                raise HTTPException(
+                    status_code=422,
+                    detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+                )
             try:
                 last_started = datetime.fromisoformat(last["started_at"])
                 last_attempt_number = int(last["attempt_number"])
                 last_id = UUID(last["id"])
             except (KeyError, ValueError, TypeError) as exc:
-                raise HTTPException(status_code=422, detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}]) from exc
+                raise HTTPException(
+                    status_code=422,
+                    detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+                ) from exc
             query = query.where(
                 or_(
                     DeliveryAttempt.started_at < last_started,
                     and_(DeliveryAttempt.started_at == last_started, DeliveryAttempt.attempt_number < last_attempt_number),
-                    and_(DeliveryAttempt.started_at == last_started, DeliveryAttempt.attempt_number == last_attempt_number, DeliveryAttempt.id < last_id),
+                    and_(
+                        DeliveryAttempt.started_at == last_started,
+                        DeliveryAttempt.attempt_number == last_attempt_number,
+                        DeliveryAttempt.id < last_id,
+                    ),
                 )
             )
 
@@ -220,7 +290,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
                 json.dumps(
                     {
                         "v": 1,
-                        "status": status,
+                        "filters": current_filters,
                         "last": {
                             "started_at": last_attempt.started_at.isoformat(),
                             "attempt_number": last_attempt.attempt_number,

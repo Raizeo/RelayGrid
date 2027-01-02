@@ -43,6 +43,7 @@ from app.receiver.errors import (
     register_error_handlers,
     resolve_request_id,
 )
+from app.receiver.params import normalize_utc_timestamp
 from app.receiver.schema_api import (
     MAX_VERSION,
     SCHEMA_ID_PATTERN,
@@ -216,7 +217,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Idempotency-Key", "X-API-Key", "X-Request-ID"],
-    expose_headers=["X-Request-ID"],
+    expose_headers=["X-Request-ID", "X-Total-Count"],
 )
 
 
@@ -573,24 +574,6 @@ def create_event(
     return event_response(event)
 
 
-def _normalize_event_timestamp(value: datetime | None, field_name: str) -> datetime | None:
-    """Require timezone-aware timestamps and normalize them to UTC."""
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        raise HTTPException(
-            status_code=422,
-            detail=[
-                {
-                    "type": "value_error",
-                    "loc": ["query", field_name],
-                    "msg": "Timezone-aware timestamp required",
-                }
-            ],
-        )
-    return value.astimezone(timezone.utc)
-
-
 def _encode_cursor(payload: dict) -> str:
     raw = json.dumps(payload, sort_keys=True, default=str).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -632,8 +615,8 @@ def list_events(
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
-    created_after = _normalize_event_timestamp(created_after, "created_after")
-    created_before = _normalize_event_timestamp(created_before, "created_before")
+    created_after = normalize_utc_timestamp(created_after, "created_after")
+    created_before = normalize_utc_timestamp(created_before, "created_before")
     if created_after is not None and created_before is not None and created_after > created_before:
         raise HTTPException(
             status_code=422,
@@ -791,13 +774,51 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
 @app.get(
     "/v1/events/{event_id}/attempts",
     response_model=list[AttemptResponse],
-    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+    responses={
+        401: {"model": ErrorEnvelope},
+        404: {"model": ErrorEnvelope},
+        422: {"model": ErrorEnvelope},
+    },
 )
-def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
+def list_attempts(
+    event_id: UUID,
+    response: Response,
+    limit: int = Query(
+        default=100,
+        ge=1,
+        le=500,
+        description="Maximum number of delivery attempts to return (default 100, max 500).",
+    ),
+    offset: int = Query(
+        default=0,
+        ge=0,
+        description="Number of delivery attempts to skip from the start of the event history.",
+    ),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_api_key),
+):
+    """Return delivery attempts for a single event ordered by `attempt_number ASC`.
+
+    Results are bounded by `limit` (default 100, max 500) and `offset` (default 0).
+    The total number of attempts for the event is returned in the `X-Total-Count` response header.
+    """
     if db.get(Event, event_id) is None:
         raise HTTPException(status_code=404, detail="Event not found")
+    total = (
+        db.scalar(
+            select(func.count())
+            .select_from(DeliveryAttempt)
+            .where(DeliveryAttempt.event_id == event_id)
+        )
+        or 0
+    )
+    response.headers["X-Total-Count"] = str(total)
     attempts = db.scalars(
-        select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id).order_by(DeliveryAttempt.attempt_number)
+        select(DeliveryAttempt)
+        .where(DeliveryAttempt.event_id == event_id)
+        .order_by(DeliveryAttempt.attempt_number.asc())
+        .limit(limit)
+        .offset(offset)
     ).all()
     return [
         AttemptResponse(

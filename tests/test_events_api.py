@@ -1,4 +1,5 @@
-from uuid import UUID
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -8,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 
 from app.receiver import main as receiver
-from app.db.models import Event
+from app.db.models import DeliveryAttempt, Event
 from app.worker import main as worker
 
 
@@ -72,7 +73,9 @@ def test_event_ingestion_lists_details_and_attempt_history(database):
         assert page.items[0].id == event.id
         detail = receiver.get_event(event.id, db=db, _=None)
         assert detail.payload == {"id": "pay_1"}
-        assert receiver.list_attempts(event.id, db=db, _=None) == []
+        attempts_response = Response()
+        assert receiver.list_attempts(event.id, attempts_response, limit=100, offset=0, db=db, _=None) == []
+        assert attempts_response.headers["X-Total-Count"] == "0"
 
 
 def test_error_codes_are_exposed_in_event_and_attempt_api_responses(client, monkeypatch):
@@ -538,3 +541,84 @@ def test_replay_retry_works_after_the_source_event_was_deleted(client, database)
     retried = replay(client, event_id, "retry")
     assert (retried.status_code, retried.json()["id"]) == (200, replay_id)
     assert replay(client, event_id, "new").status_code == 404
+
+
+def test_event_attempts_pagination_ordering_and_total_count_header(client, database):
+    event_id = create(client, {"n": 1})
+    empty_event_id = create(client, {"n": 2})
+
+    now = datetime.now(timezone.utc)
+    with database() as db:
+        # Insert out of order to verify attempt_number ASC sorting
+        for attempt_number in (3, 1, 5, 2, 4):
+            db.add(
+                DeliveryAttempt(
+                    event_id=UUID(event_id),
+                    attempt_number=attempt_number,
+                    status="delivered" if attempt_number == 5 else "retry_scheduled",
+                    started_at=now - timedelta(minutes=10 - attempt_number),
+                    completed_at=now - timedelta(minutes=10 - attempt_number),
+                    next_retry_at=None if attempt_number == 5 else now - timedelta(minutes=9 - attempt_number),
+                    response_status=200 if attempt_number == 5 else 503,
+                    duration_ms=100 * attempt_number,
+                )
+            )
+        db.commit()
+
+    full = client.get(f"/v1/events/{event_id}/attempts")
+    assert full.status_code == 200
+    assert full.headers["X-Total-Count"] == "5"
+    assert [item["attempt_number"] for item in full.json()] == [1, 2, 3, 4, 5]
+
+    page1 = client.get(f"/v1/events/{event_id}/attempts?limit=2&offset=0")
+    assert page1.status_code == 200
+    assert page1.headers["X-Total-Count"] == "5"
+    assert [item["attempt_number"] for item in page1.json()] == [1, 2]
+
+    page2 = client.get(f"/v1/events/{event_id}/attempts?limit=2&offset=2")
+    assert page2.status_code == 200
+    assert page2.headers["X-Total-Count"] == "5"
+    assert [item["attempt_number"] for item in page2.json()] == [3, 4]
+
+    page3 = client.get(f"/v1/events/{event_id}/attempts?limit=2&offset=4")
+    assert page3.status_code == 200
+    assert page3.headers["X-Total-Count"] == "5"
+    assert [item["attempt_number"] for item in page3.json()] == [5]
+
+    beyond = client.get(f"/v1/events/{event_id}/attempts?limit=2&offset=10")
+    assert beyond.status_code == 200
+    assert beyond.headers["X-Total-Count"] == "5"
+    assert beyond.json() == []
+
+    empty = client.get(f"/v1/events/{empty_event_id}/attempts")
+    assert empty.status_code == 200
+    assert empty.headers["X-Total-Count"] == "0"
+    assert empty.json() == []
+
+    missing = client.get(f"/v1/events/{uuid4()}/attempts")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+
+
+@pytest.mark.parametrize("query", ["limit=0", "limit=501", "offset=-1"])
+def test_event_attempts_rejects_invalid_pagination_bounds(client, query):
+    event_id = create(client, {"n": 1})
+    response = client.get(f"/v1/events/{event_id}/attempts?{query}")
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+def test_event_attempts_exposes_total_count_header_in_cors(client):
+    event_id = create(client, {"n": 1})
+    origin = receiver.cors_origins[0]
+
+    response = client.get(f"/v1/events/{event_id}/attempts", headers={"Origin": origin})
+    assert response.status_code == 200
+    exposed = {
+        header.strip().lower()
+        for header in response.headers.get("Access-Control-Expose-Headers", "").split(",")
+        if header.strip()
+    }
+    assert "x-total-count" in exposed
+    assert "x-request-id" in exposed
