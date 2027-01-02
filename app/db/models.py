@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -121,6 +122,18 @@ class DeliveryAttempt(Base):
     error_code = mapped_column(String(32), nullable=True)
     duration_ms = mapped_column(Integer, nullable=True)
     next_retry_at = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WorkerLease(Base):
+    """Who does a cluster-wide job, and until when. See ``app.worker.leader``."""
+
+    __tablename__ = "worker_leases"
+
+    name = mapped_column(String(64), primary_key=True)
+    owner_id = mapped_column(Uuid(as_uuid=True), nullable=False)
+    acquired_at = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at = mapped_column(DateTime(timezone=True), nullable=False)
+    fencing_token = mapped_column(BigInteger, nullable=False, default=1, server_default=text("1"))
 
 
 class AuditLog(Base):

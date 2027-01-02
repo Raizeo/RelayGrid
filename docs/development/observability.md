@@ -24,9 +24,36 @@ A sample scrape config lives at [infrastructure/prometheus/prometheus.yml](../..
 - **Worker errors:** `rate(relaygrid_worker_delivery_errors_total[5m])` (should remain `0`).
 - **Queue depth:** `relaygrid_queue_events` by `status` (`pending`, `retry_scheduled`, `processing`, `failed`).
 - **Oldest due work:** `relaygrid_queue_oldest_due_age_seconds` by scheduled status. A value of `0` means that status has no due event.
+- **Leading worker:** `relaygrid_worker_is_leader{role="maintenance"}`. `sum()` over all workers should be `1`.
 - **Expired leases:** `relaygrid_expired_leases_count` (processing rows older than `PROCESSING_LEASE_SECONDS`).
 
-Queue gauges are refreshed by each worker at most once every `QUEUE_METRICS_REFRESH_SECONDS` (default `15`). Scrapes read cached gauges and do not query PostgreSQL. Each worker replica reports its own view of the shared database; when scraping multiple replicas, use `max()` across replicas for these cluster-wide values rather than `sum()`. If a refresh fails, the worker logs the error class and retains its last successful values.
+Queue gauges are refreshed by the leading worker at most once every `QUEUE_METRICS_REFRESH_SECONDS` (default `15`). Scrapes read cached gauges and do not query PostgreSQL. If a refresh fails, the worker logs the error class and retains its last successful values.
+
+### Which worker leads
+
+With several workers, one of them cleans up old events and refreshes the queue gauges. All of them keep claiming and delivering events. The leader holds a row in `worker_leases` for `WORKER_MAINTENANCE_LEASE_SECONDS` (default `45`) and renews it after a third of that time.
+
+- **Normal stop:** the leader ends its lease, and another worker takes over within about one `WORKER_POLL_INTERVAL`.
+- **Crash:** another worker takes over once the lease has run out. Until then, no worker cleans up or refreshes the queue gauges.
+- **Database clock:** the times come from PostgreSQL, so the clocks of the workers don't have to agree.
+- **`fencing_token`:** grows by one with every new term and never starts again. The logs `worker_leadership_acquired`, `worker_leadership_lost` and `worker_leadership_released` contain it.
+
+Workers that don't lead report `0` in the queue gauges. Use `max()`, or ask only the leader:
+
+```promql
+max by (status) (relaygrid_queue_events)
+relaygrid_queue_events and on (job, instance) relaygrid_worker_is_leader{role="maintenance"} == 1
+```
+
+Don't use `avg()` or `min()` for them, and check alerts that look at a single worker. An alert for a missing leader should wait longer than the lease:
+
+```promql
+sum(relaygrid_worker_is_leader{role="maintenance"}) < 1   # for: 2m
+```
+
+With `WORKER_LEADER_ELECTION_ENABLED=false`, every worker does the maintenance as before, and each of them reports `1`.
+
+The lease is a table row and not a session advisory lock, because an advisory lock needs a connection of its own all the time and doesn't work behind PgBouncer's transaction pooling. Run the migrations before starting the new workers. Without the table, a worker logs `worker_leadership_check_failed` and keeps delivering, but does no maintenance.
 
 ## Distributed Tracing (OpenTelemetry + Jaeger)
 

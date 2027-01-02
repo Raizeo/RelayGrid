@@ -41,10 +41,12 @@ from app.metrics import (
     QUEUE_OLDEST_DUE_AGE_SECONDS,
     QUEUE_STATUSES,
     WORKER_EVENTS_CLAIMED_TOTAL,
+    WORKER_IS_LEADER,
     WORKER_DELIVERY_ERRORS_TOTAL,
     metrics_enabled,
 )
 from app.settings import SettingsError, get_settings
+from app.worker.leader import MAINTENANCE, MaintenanceLeader
 
 _settings = get_settings()
 _worker_settings = _settings.worker
@@ -78,6 +80,8 @@ RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
 EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
 EVENT_RETENTION_BATCH_SIZE = _worker_settings.event_retention_batch_size
 EVENT_RETENTION_INTERVAL_SECONDS = _worker_settings.event_retention_interval_seconds
+LEADER_ELECTION_ENABLED = _worker_settings.leader_election_enabled
+MAINTENANCE_LEASE_SECONDS = _worker_settings.maintenance_lease_seconds
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -106,6 +110,9 @@ class JsonFormatter(logging.Formatter):
             "health_port",
             "completed",
             "pending",
+            "owner_id",
+            "lease_name",
+            "fencing_token",
         ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
@@ -326,6 +333,14 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
         ):
             pass
     return claimed
+
+
+def clear_queue_metrics() -> None:
+    """Back to zero, as on a worker that never led. Old values would distort ``max()``."""
+    for status in QUEUE_STATUSES:
+        QUEUE_EVENTS.labels(status=status).set(0)
+        QUEUE_OLDEST_DUE_AGE_SECONDS.labels(status=status).set(0)
+    EXPIRED_LEASES_COUNT.set(0)
 
 
 def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None = None) -> int:
@@ -705,14 +720,18 @@ def run_worker() -> None:
     metrics_server = None
     health_server = None
 
-    metrics_server = start_worker_metrics_server()
-
     pool = ThreadPoolExecutor(
         max_workers=WORKER_CONCURRENCY,
         thread_name_prefix="relaygrid-delivery",
     )
     wait_for_pool = True
     next_retention_cleanup = 0.0
+    leader = None
+    if LEADER_ELECTION_ENABLED:
+        leader = MaintenanceLeader(MAINTENANCE_LEASE_SECONDS, on_loss=clear_queue_metrics)
+    else:
+        # Every worker does its own maintenance, as if it were the only one.
+        WORKER_IS_LEADER.labels(role=MAINTENANCE).set_function(lambda: 1)
     try:
         metrics_server = start_worker_metrics_server()
         health_server = start_worker_health_server()
@@ -722,8 +741,15 @@ def run_worker() -> None:
             while not stopping.is_set():
                 mark_worker_heartbeat()
 
+                if leader is not None:
+                    leader.keep(SessionLocal, POLL_INTERVAL)
+
                 monotonic_now = time.monotonic()
-                if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
+                if (
+                    EVENT_RETENTION_DAYS > 0
+                    and monotonic_now >= next_retention_cleanup
+                    and (leader is None or leader.is_leader)
+                ):
                     try:
                         cleaned = cleanup_terminal_events()
                         if cleaned:
@@ -740,7 +766,8 @@ def run_worker() -> None:
                         monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
                     )
 
-                if metrics_enabled():
+                # Asked again, because the cleanup may have outlasted the lease.
+                if metrics_enabled() and (leader is None or leader.is_leader):
                     refresh_queue_metrics()
 
                 claimed = claim_events(
@@ -768,6 +795,9 @@ def run_worker() -> None:
                     stopping.wait(POLL_INTERVAL)
 
     finally:
+        if leader is not None:
+            leader.step_down(SessionLocal)
+
         pool.shutdown(wait=wait_for_pool, cancel_futures=True)
 
         if health_server is not None:

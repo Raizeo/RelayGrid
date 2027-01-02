@@ -403,6 +403,55 @@ def test_tls_settings_valid_pairing_blank_values_and_redaction():
     assert secret_pass not in repr(configured)
 
 
+def test_leader_election_settings():
+    defaults = load_settings(env=_base_env()).worker
+    assert defaults.leader_election_enabled is True
+    assert defaults.maintenance_lease_seconds == 45.0
+
+    custom = load_settings(
+        env=_base_env(
+            WORKER_LEADER_ELECTION_ENABLED="false",
+            WORKER_MAINTENANCE_LEASE_SECONDS="5",
+            DELIVERY_TIMEOUT_SECONDS="2",
+            WORKER_POLL_INTERVAL="1",
+        )
+    ).worker
+    assert custom.leader_election_enabled is False
+    assert custom.maintenance_lease_seconds == 5.0
+
+    # A long delivery timeout must not make the default invalid.
+    slow = load_settings(
+        env=_base_env(
+            DELIVERY_TIMEOUT_SECONDS="58",
+            PROCESSING_LEASE_SECONDS="90",
+            WORKER_SHUTDOWN_GRACE_SECONDS="60",
+        )
+    ).worker
+    assert slow.maintenance_lease_seconds == 90.0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"WORKER_LEADER_ELECTION_ENABLED": "maybe"},
+        {"WORKER_MAINTENANCE_LEASE_SECONDS": "nan"},
+        {"WORKER_MAINTENANCE_LEASE_SECONDS": "soon"},
+        # Too short for the default delivery timeout of 10 s and poll interval of 2 s.
+        {"WORKER_MAINTENANCE_LEASE_SECONDS": "17.9"},
+        # Never below 5 s, however short the other times are.
+        {
+            "WORKER_MAINTENANCE_LEASE_SECONDS": "4.9",
+            "DELIVERY_TIMEOUT_SECONDS": "1",
+            "WORKER_POLL_INTERVAL": "0.1",
+        },
+    ],
+)
+def test_leader_election_settings_reject_bad_values(overrides):
+    name = next(iter(overrides))
+    with pytest.raises(SettingsError, match=name):
+        load_settings(env=_base_env(**overrides))
+
+
 @pytest.mark.parametrize(
     ("overrides", "expected_names"),
     [
