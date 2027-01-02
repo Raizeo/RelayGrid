@@ -121,6 +121,7 @@ def test_migration_keeps_events_that_were_already_stored(postgres_url, tmp_path,
             "0005_replay_idempotency.sql",
             "0005_timestamp_invariants.sql",
             "0007_event_schema_registry.sql",
+            "0008_worker_leases.sql",
         ]
         with engine.connect() as connection:
             row = connection.execute(text("SELECT payload, payload_sha256 FROM events")).one()

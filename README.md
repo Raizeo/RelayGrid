@@ -621,6 +621,8 @@ target. Destination registration and fan-out are not implemented yet.
 | `EVENT_RETENTION_DAYS` | `30` | integer `0..36500`; `0` disables cleanup | Worker terminal event retention |
 | `EVENT_RETENTION_BATCH_SIZE` | `100` | integer `1..10000` | Maximum terminal events deleted per cleanup transaction |
 | `EVENT_RETENTION_INTERVAL_SECONDS` | `60` | finite number `>= 1` | Worker cleanup interval |
+| `WORKER_LEADER_ELECTION_ENABLED` | `true` | boolean | One worker at a time does the cleanup and the queue metrics; `false` lets every worker do them |
+| `WORKER_MAINTENANCE_LEASE_SECONDS` | `45` | finite number `>= 5` and `>= 1.5 * (DELIVERY_TIMEOUT_SECONDS + WORKER_POLL_INTERVAL)` | How long a leader that crashed still blocks the others |
 | `WORKER_CONCURRENCY` | `4` | integer `>= 1` | Worker thread pool size |
 | `WORKER_POLL_INTERVAL` | `2` | finite number `>= 0.1` | Worker idle poll interval (seconds) |
 | `WORKER_HEALTH_HOST` | `0.0.0.0` | non-empty bind address | Worker health probe listener |
@@ -648,8 +650,8 @@ workers take separate batches without holding locks while sending deliveries.
 Deleting an event also deletes its delivery attempts. Its idempotency key is
 kept for the same retention period and becomes reusable when the event is
 deleted; clients should avoid reusing keys inside that period. Set
-`EVENT_RETENTION_DAYS=0` to disable cleanup. This feature adds no schema
-migration.
+`EVENT_RETENTION_DAYS=0` to disable cleanup. With several workers, only the
+[leader](docs/development/observability.md#which-worker-leads) runs the cleanup.
 
 ### Install dependencies
 
@@ -937,8 +939,9 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | `relaygrid_queue_events` | Gauge | events | `status` (`pending`, `retry_scheduled`, `processing`, `failed`) | Current queue depth by event state |
 | `relaygrid_queue_oldest_due_age_seconds` | Gauge | seconds | `status` (`pending`, `retry_scheduled`, `processing`, `failed`) | Age of the oldest due pending or scheduled retry event per status; zero when none is due |
 | `relaygrid_expired_leases_count` | Gauge | events | — | Processing events older than `PROCESSING_LEASE_SECONDS` |
+| `relaygrid_worker_is_leader` | Gauge | — | `role` (`maintenance`) | `1` on the worker that does the cluster-wide maintenance, `0` on the others |
 
-Queue gauges are refreshed by worker replicas at most once per `QUEUE_METRICS_REFRESH_SECONDS`; `/metrics` reads the cached values and does not query PostgreSQL. Replicas report the same shared queue independently, so aggregate with `max()` rather than `sum()` when scraping multiple workers. Failed refreshes retain the last successful values.
+Queue gauges are refreshed by the leading worker at most once per `QUEUE_METRICS_REFRESH_SECONDS`; `/metrics` reads the cached values and does not query PostgreSQL. The other workers report `0`, so aggregate with `max()` rather than `avg()` or `min()` when scraping multiple workers. Failed refreshes retain the last successful values.
 
 ## Contributing
 

@@ -90,6 +90,13 @@ EXPIRED_LEASES_COUNT = Gauge(
     "Current processing events whose worker lease has expired.",
 )
 
+WORKER_IS_LEADER = Gauge(
+    "relaygrid_worker_is_leader",
+    "1 while this worker does the cluster-wide work of the role, otherwise 0.",
+    labelnames=("role",),
+)
+WORKER_IS_LEADER.labels(role="maintenance")
+
 QUEUE_STATUSES = ("pending", "retry_scheduled", "processing", "failed")
 for _status in QUEUE_STATUSES:
     QUEUE_EVENTS.labels(status=_status)

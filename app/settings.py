@@ -72,6 +72,8 @@ class WorkerSettings:
     event_retention_days: int = 30
     event_retention_batch_size: int = 100
     event_retention_interval_seconds: float = 60.0
+    leader_election_enabled: bool = True
+    maintenance_lease_seconds: float = 45.0
     # repr=False keeps the secret out of logged or printed settings.
     delivery_signing_secret: str | None = field(default=None, repr=False)
     delivery_ca_bundle_path: str | None = None
@@ -310,6 +312,10 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         env, "WORKER_SHUTDOWN_GRACE_SECONDS", 20.0, min_value=delivery_timeout
     )
 
+    # The leader renews after a third of its lease, on the first pass of the worker
+    # loop that comes then. The longest pass has to fit into the rest.
+    min_maintenance_lease = max(5.0, 1.5 * (delivery_timeout + poll_interval))
+
     min_lease = delivery_timeout + 1.0
     processing_lease = _parse_float(env, "PROCESSING_LEASE_SECONDS", 60.0, min_value=min_lease)
 
@@ -384,6 +390,17 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         ),
         event_retention_interval_seconds=_parse_float(
             env, "EVENT_RETENTION_INTERVAL_SECONDS", 60.0, min_value=1.0
+        ),
+        leader_election_enabled=parse_bool_str(
+            env.get("WORKER_LEADER_ELECTION_ENABLED"),
+            name="WORKER_LEADER_ELECTION_ENABLED",
+            default=True,
+        ),
+        maintenance_lease_seconds=_parse_float(
+            env,
+            "WORKER_MAINTENANCE_LEASE_SECONDS",
+            max(45.0, min_maintenance_lease),
+            min_value=min_maintenance_lease,
         ),
     )
 
