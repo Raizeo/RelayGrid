@@ -440,3 +440,66 @@ def test_tls_settings_reject_unpaired_values_without_leaking_password(
     for name in expected_names:
         assert name in message
     assert "must-not-leak-password" not in message
+    
+
+def test_settings_repr_redacts_database_password_and_api_key():
+    from app.settings import DatabaseSettings
+
+    db_url = "postgresql+psycopg://relaygrid:s%40cr%3At@db:5432/relaygrid"
+    api_key = "super-secret-api-key"
+    settings = load_settings(env={"DATABASE_URL": db_url, "RELAYGRID_API_KEY": api_key})
+
+    assert settings.database.url == db_url
+    assert settings.api.api_key == api_key
+
+    for rendered in (repr(settings), repr(settings.database)):
+        assert "s%40cr%3At" not in rendered
+        assert "s@cr:et" not in rendered
+        assert "***" in rendered
+        assert "db:5432/relaygrid" in rendered
+
+    for rendered in (repr(settings), repr(settings.api)):
+        assert api_key not in rendered
+
+    assert "sqlite://" in repr(DatabaseSettings(url="sqlite://"))
+    assert "***" in repr(DatabaseSettings(url="not-a-valid-url"))
+
+
+def test_cors_origins_accepts_valid_and_normalizes_case():
+    origins = (
+        "HTTPS://RelayGrid-Frontend.Vercel.APP,"
+        "http://localhost:3000,"
+        "http://127.0.0.1:3000,"
+        "http://[::1]:3000"
+    )
+    settings = load_settings(env=_base_env(RELAYGRID_CORS_ORIGINS=origins))
+    assert settings.api.cors_origins == (
+        "https://relaygrid-frontend.vercel.app",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://[::1]:3000",
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_origins",
+    [
+        "*",
+        "https://app.example.com/",
+        "https://app.example.com/path",
+        "ftp://app.example.com",
+        "https://user:pass@app.example.com",
+        "https://app.example.com?x=1",
+        "https://app.example.com#section",
+        "not-a-url",
+        "",
+        " , , ",
+        "http://localhost:99999",
+    ],
+)
+def test_cors_origins_rejects_invalid_values(raw_origins):
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(RELAYGRID_CORS_ORIGINS=raw_origins))
+    message = str(exc_info.value)
+    assert "RELAYGRID_CORS_ORIGINS" in message
+    assert "user:pass" not in message
