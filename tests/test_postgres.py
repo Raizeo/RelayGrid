@@ -803,7 +803,10 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == [
+        "0007_event_schema_registry.sql",
+        "0009_delivery_ordering_key.sql",
+    ]
 
     with engine.connect() as connection:
         row = connection.execute(
