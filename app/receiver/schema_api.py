@@ -218,10 +218,10 @@ def create_schema_router(auth_dependency) -> APIRouter:
     @router.get("", response_model=SchemaPage, responses={422: {"model": ErrorEnvelope}})
     def list_versions(
         schema_id: Annotated[str | None, Query(pattern=SCHEMA_ID_PATTERN)] = None,
-        status: SchemaStatus | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
         db: Session = Depends(get_db),
+        status: SchemaStatus | None = Query(default=None),
     ):
         query = select(EventSchemaVersion)
         count = select(func.count()).select_from(EventSchemaVersion)
