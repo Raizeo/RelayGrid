@@ -1,0 +1,49 @@
+groups:
+  - name: relaygrid-delivery-slo
+    interval: 30s
+    rules:
+      - record: relaygrid:slo:delivery_success_ratio:5m
+        expr: |
+          sum(rate(relaygrid_delivery_event_duration_seconds_bucket{outcome="delivered",le="300"}[5m]))
+          /
+          sum(rate(relaygrid_delivery_events_total[5m]))
+      - record: relaygrid:slo:delivery_error_ratio:5m
+        expr: |
+          sum(rate(relaygrid_delivery_events_total{outcome="failed"}[5m]))
+          /
+          sum(rate(relaygrid_delivery_events_total[5m]))
+      - record: relaygrid:slo:delivery_error_ratio:1h
+        expr: |
+          sum(rate(relaygrid_delivery_events_total{outcome="failed"}[1h]))
+          /
+          sum(rate(relaygrid_delivery_events_total[1h]))
+      - record: relaygrid:slo:delivery_error_ratio:30m
+        expr: |
+          sum(rate(relaygrid_delivery_events_total{outcome="failed"}[30m]))
+          /
+          sum(rate(relaygrid_delivery_events_total[30m]))
+      - record: relaygrid:slo:delivery_error_ratio:6h
+        expr: |
+          sum(rate(relaygrid_delivery_events_total{outcome="failed"}[6h]))
+          /
+          sum(rate(relaygrid_delivery_events_total[6h]))
+      - alert: RelayGridDeliverySLOFastBurn
+        expr: |
+          (relaygrid:slo:delivery_error_ratio:5m / 0.01 > 14.4)
+          and on() (relaygrid:slo:delivery_error_ratio:1h / 0.01 > 14.4)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: RelayGrid delivery SLO is burning quickly
+          description: The 99% delivery SLO error budget is burning above 14.4x in both 5m and 1h windows.
+      - alert: RelayGridDeliverySLOSlowBurn
+        expr: |
+          (relaygrid:slo:delivery_error_ratio:30m / 0.01 > 6)
+          and on() (relaygrid:slo:delivery_error_ratio:6h / 0.01 > 6)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: RelayGrid delivery SLO is burning steadily
+          description: The 99% delivery SLO error budget is burning above 6x in both 30m and 6h windows.

@@ -1,0 +1,55 @@
+{
+  "uid": "relaygrid-delivery-slo",
+  "title": "RelayGrid Delivery SLO",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-24h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Delivery success within 5 minutes (5m)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [{ "expr": "relaygrid:slo:delivery_success_ratio:5m", "legendFormat": "success ratio" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 }, "overrides": [] }
+    },
+    {
+      "id": 2,
+      "title": "Terminal delivery error ratio (5m)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [{ "expr": "relaygrid:slo:delivery_error_ratio:5m", "legendFormat": "error ratio" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0 }, "overrides": [] }
+    },
+    {
+      "id": 3,
+      "title": "Terminal events by outcome and retry history",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [{ "expr": "sum by (outcome, attempt) (rate(relaygrid_delivery_events_total[5m]))", "legendFormat": "{{outcome}} / {{attempt}}" }],
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
+    },
+    {
+      "id": 4,
+      "title": "End to end delivery duration p95",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [{ "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(relaygrid_delivery_event_duration_seconds_bucket[5m])))", "legendFormat": "{{outcome}}" }],
+      "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] }
+    },
+    {
+      "id": 5,
+      "title": "Error budget burn rate",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "relaygrid:slo:delivery_error_ratio:5m / 0.01", "legendFormat": "5m" },
+        { "expr": "relaygrid:slo:delivery_error_ratio:30m / 0.01", "legendFormat": "30m" },
+        { "expr": "relaygrid:slo:delivery_error_ratio:1h / 0.01", "legendFormat": "1h" },
+        { "expr": "relaygrid:slo:delivery_error_ratio:6h / 0.01", "legendFormat": "6h" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "none", "min": 0 }, "overrides": [] }
+    }
+  ]
+}

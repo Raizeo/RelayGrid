@@ -142,7 +142,8 @@ def test_metrics_disabled_access_mode_returns_non_revealing_404(client, monkeypa
     monkeypatch.setenv("METRICS_ACCESS", "disabled")
     response = client.get("/metrics")
     assert response.status_code == 404
-    assert response.json() == {"detail": "Not Found"}
+    assert response.json()["error"]["code"] == "not_found"
+    assert response.json()["error"]["message"] == "Not Found"
     assert "relaygrid_" not in response.text
     assert client.get("/health").status_code == 200
 
@@ -159,7 +160,8 @@ def test_metrics_api_key_access_mode(client, monkeypatch):
     monkeypatch.setenv("RELAYGRID_API_KEY", "metrics-access-secret")
     denied = client.get("/metrics")
     assert denied.status_code == 404
-    assert denied.json() == {"detail": "Not Found"}
+    assert denied.json()["error"]["code"] == "not_found"
+    assert denied.json()["error"]["message"] == "Not Found"
     assert "relaygrid_" not in denied.text
 
     wrong = client.get("/metrics", headers={"X-API-Key": "wrong"})
@@ -252,6 +254,12 @@ def test_worker_delivery_metrics_distinguish_outcomes_and_latency(database, monk
     before_retry = sample_value("relaygrid_delivery_attempts_total", {"outcome": "retry_scheduled"})
     before_failed = sample_value("relaygrid_delivery_attempts_total", {"outcome": "failed"})
     before_delivered_dur = sample_value("relaygrid_delivery_duration_seconds_count", {"outcome": "delivered"})
+    before_terminal_first = sample_value(
+        "relaygrid_delivery_events_total", {"outcome": "delivered", "attempt": "first"}
+    )
+    before_terminal_failed = sample_value(
+        "relaygrid_delivery_events_total", {"outcome": "failed", "attempt": "first"}
+    )
 
     claimed = worker.claim_events(batch_size=10)
     assert len(claimed) == 3
@@ -269,6 +277,50 @@ def test_worker_delivery_metrics_distinguish_outcomes_and_latency(database, monk
     assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "retry_scheduled"}) == before_retry + 1
     assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "failed"}) == before_failed + 1
     assert sample_value("relaygrid_delivery_duration_seconds_count", {"outcome": "delivered"}) == before_delivered_dur + 1
+    assert sample_value(
+        "relaygrid_delivery_events_total", {"outcome": "delivered", "attempt": "first"}
+    ) == before_terminal_first + 1
+    assert sample_value(
+        "relaygrid_delivery_events_total", {"outcome": "failed", "attempt": "first"}
+    ) == before_terminal_failed + 1
+
+
+def test_terminal_slo_metrics_count_eventual_success_and_acceptance_latency(database, monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(worker, "retry_delay", lambda _attempt: 0)
+
+    with database() as db:
+        event = Event(
+            event_type="test.delayed-success",
+            payload={},
+            created_at=datetime.now(timezone.utc) - timedelta(seconds=60),
+        )
+        db.add(event)
+        db.commit()
+        event_id = event.id
+
+    before_retry = sample_value("relaygrid_delivery_attempts_total", {"outcome": "retry_scheduled"})
+    before_eventual = sample_value(
+        "relaygrid_delivery_events_total", {"outcome": "delivered", "attempt": "retried"}
+    )
+    before_duration = sample_value(
+        "relaygrid_delivery_event_duration_seconds_sum", {"outcome": "delivered"}
+    )
+
+    first_claim = worker.claim_events()
+    with httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(503))) as client:
+        worker.deliver_event(event_id, dict(first_claim)[event_id], client=client)
+    second_claim = worker.claim_events()
+    with httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(204))) as client:
+        worker.deliver_event(event_id, dict(second_claim)[event_id], client=client)
+
+    assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "retry_scheduled"}) == before_retry + 1
+    assert sample_value(
+        "relaygrid_delivery_events_total", {"outcome": "delivered", "attempt": "retried"}
+    ) == before_eventual + 1
+    assert sample_value("relaygrid_delivery_event_duration_seconds_sum", {"outcome": "delivered"}) >= before_duration + 60
 
 
 def test_worker_lease_reclaim_records_interrupted_and_reclaimed_metrics(database, monkeypatch):

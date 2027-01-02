@@ -34,6 +34,8 @@ from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
+    DELIVERY_EVENTS_TOTAL,
+    DELIVERY_EVENT_DURATION_SECONDS,
     DELIVERY_DURATION_SECONDS,
     EVENTS_EXHAUSTED_TOTAL,
     EXPIRED_LEASES_COUNT,
@@ -508,6 +510,9 @@ def send_and_record(
     elapsed_seconds = max(0.0, time.monotonic() - started)
     duration_ms = max(0, int(elapsed_seconds * 1000))
     outcome: str | None = None
+    terminal_outcome: str | None = None
+    terminal_attempt: str | None = None
+    event_duration_seconds: float | None = None
     with SessionLocal() as db, db.begin():
         now = _db_now(db)
         event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
@@ -530,6 +535,8 @@ def send_and_record(
             event.error_code = None
             event.delivered_at = now
             event.next_attempt_at = None
+            terminal_outcome = "delivered"
+            terminal_attempt = "first" if event.attempts == 1 else "retried"
         elif retryable and event.attempts < MAX_ATTEMPTS:
             outcome = "retry_scheduled"
             delay = retry_delay(event.attempts)
@@ -553,11 +560,18 @@ def send_and_record(
                 else error_code
             )
             event.next_attempt_at = None
+            terminal_outcome = "failed"
+            terminal_attempt = "first" if event.attempts == 1 else "retried"
+        if terminal_outcome is not None:
+            event_duration_seconds = max(0.0, (now - aware_utc(event.created_at)).total_seconds())
         outcome = attempt.status
 
     if outcome is not None and metrics_enabled():
         DELIVERY_ATTEMPTS_TOTAL.labels(outcome=outcome).inc()
         DELIVERY_DURATION_SECONDS.labels(outcome=outcome).observe(elapsed_seconds)
+        if terminal_outcome is not None and event_duration_seconds is not None:
+            DELIVERY_EVENTS_TOTAL.labels(outcome=terminal_outcome, attempt=terminal_attempt).inc()
+            DELIVERY_EVENT_DURATION_SECONDS.labels(outcome=terminal_outcome).observe(event_duration_seconds)
 
     logger.info(
         "delivery_finished",
@@ -704,8 +718,6 @@ def run_worker() -> None:
     mark_worker_heartbeat()
     metrics_server = None
     health_server = None
-
-    metrics_server = start_worker_metrics_server()
 
     pool = ThreadPoolExecutor(
         max_workers=WORKER_CONCURRENCY,

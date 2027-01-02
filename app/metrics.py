@@ -63,6 +63,19 @@ DELIVERY_DURATION_SECONDS = Histogram(
     buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
 )
 
+DELIVERY_EVENTS_TOTAL = Counter(
+    "relaygrid_delivery_events_total",
+    "Terminal delivery events by final outcome and whether success took retries.",
+    labelnames=("outcome", "attempt"),
+)
+
+DELIVERY_EVENT_DURATION_SECONDS = Histogram(
+    "relaygrid_delivery_event_duration_seconds",
+    "Time from event acceptance to its terminal delivery outcome in seconds.",
+    labelnames=("outcome",),
+    buckets=(1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600),
+)
+
 EVENTS_EXHAUSTED_TOTAL = Counter(
     "relaygrid_events_exhausted_total",
     "Total number of events marked failed after exhausting delivery attempts during lease recovery.",
