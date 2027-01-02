@@ -32,6 +32,8 @@ from app.metrics import (
     EVENTS_REPLAYED_TOTAL,
     HTTP_REQUESTS_TOTAL,
     HTTP_REQUEST_DURATION_SECONDS,
+    SCHEMA_DEPRECATED_USES_TOTAL,
+    SCHEMA_VALIDATION_TOTAL,
     metrics_access_mode,
     metrics_enabled,
     render_metrics,
@@ -46,8 +48,10 @@ from app.receiver.errors import (
 from app.receiver.schema_api import (
     MAX_VERSION,
     SCHEMA_ID_PATTERN,
+    SCHEMA_WARNING_HEADER,
+    check_event_schema,
     create_schema_router,
-    validate_against_schema,
+    deprecation_headers,
 )
 from app.settings import get_settings
 
@@ -376,7 +380,10 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     return (
         existing.event_type == event_data.event_type
         and json_equal(existing.payload, event_data.payload)
-        and existing.schema_id == event_data.schema_id
+        and (
+            existing.schema_id == event_data.schema_id
+            or (existing.schema_from_binding and event_data.schema_id is None)
+        )
         # A retry that names no version keeps the one the event was accepted with.
         and event_data.schema_version in (None, existing.schema_version)
     )
@@ -453,7 +460,8 @@ def readiness_check(db: Session = Depends(get_db)):
                     "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
                     "last_error, created_at, delivered_at, idempotency_key, request_id, "
                     "processing_started_at, traceparent, replay_idempotency_key, "
-                    "replay_source_id, payload_sha256, schema_id, schema_version "
+                    "replay_source_id, payload_sha256, schema_id, schema_version, "
+                    "schema_from_binding "
                     "FROM events LIMIT 1"
                 )
             )
@@ -537,14 +545,25 @@ def create_event(
         if existing:
             return reuse(existing)
 
-    schema_version = None
-    if event_data.schema_id is not None:
-        schema_version = validate_against_schema(
-            db, event_data.schema_id, event_data.schema_version, event_data.payload
-        )
+    def record_validation(mode: str, outcome: str) -> None:
+        if metrics_enabled():
+            SCHEMA_VALIDATION_TOTAL.labels(mode=mode, outcome=outcome).inc()
+
+    check = check_event_schema(
+        db,
+        event_data.event_type,
+        event_data.schema_id,
+        event_data.schema_version,
+        event_data.payload,
+        on_reject=lambda: record_validation("enforced", "rejected"),
+    )
+    deprecation = (
+        deprecation_headers(db, check.schema_id, check.schema_version) if check.schema_id else {}
+    )
     event = Event(
-        schema_id=event_data.schema_id,
-        schema_version=schema_version,
+        schema_id=check.schema_id,
+        schema_version=check.schema_version,
+        schema_from_binding=check.from_binding,
         event_type=event_data.event_type,
         payload=event_data.payload,
         idempotency_key=idempotency_key,
@@ -569,6 +588,18 @@ def create_event(
         raise HTTPException(status_code=500, detail="Failed to persist event") from None
 
     record_ingestion("accepted")
+    if check.mode:
+        record_validation(check.mode, "would_reject" if check.warning else "accepted")
+    if check.warning:
+        response.headers[SCHEMA_WARNING_HEADER] = check.warning
+        logger.warning(
+            "schema_binding_would_reject",
+            extra={"fields": {"event_id": str(event.id), "reason": check.warning}},
+        )
+    if deprecation:
+        response.headers.update(deprecation)
+        if metrics_enabled():
+            SCHEMA_DEPRECATED_USES_TOTAL.inc()
     logger.info("event_accepted", extra={"fields": {"event_id": str(event.id), "request_id": request_id}})
     return event_response(event)
 

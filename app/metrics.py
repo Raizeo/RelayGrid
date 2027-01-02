@@ -25,6 +25,25 @@ INGESTION_OUTCOMES = ("accepted", "duplicate", "conflict", "rejected", "error")
 for _outcome in INGESTION_OUTCOMES:
     EVENTS_INGESTED_TOTAL.labels(outcome=_outcome)
 
+SCHEMA_VALIDATION_TOTAL = Counter(
+    "relaygrid_schema_validation_total",
+    "Total number of events checked against an event type's schema binding, by mode and outcome.",
+    labelnames=("mode", "outcome"),
+)
+
+for _mode, _outcome in (
+    ("enforced", "accepted"),
+    ("enforced", "rejected"),
+    ("audit_only", "accepted"),
+    ("audit_only", "would_reject"),
+):
+    SCHEMA_VALIDATION_TOTAL.labels(mode=_mode, outcome=_outcome)
+
+SCHEMA_DEPRECATED_USES_TOTAL = Counter(
+    "relaygrid_schema_deprecated_uses_total",
+    "Total number of events accepted with a deprecated schema version.",
+)
+
 EVENTS_REPLAYED_TOTAL = Counter(
     "relaygrid_events_replayed_total",
     "Total number of event replay requests by outcome.",

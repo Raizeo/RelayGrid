@@ -218,6 +218,15 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
     ):
         adopted.add("0007_event_schema_registry.sql")
 
+    if (
+        has_0001
+        and _table_exists(connection, "event_schema_bindings")
+        and _table_exists(connection, "event_schema_deprecations")
+        and _column_exists(connection, "events", "schema_from_binding")
+        and "0010_event_schema_bindings.sql" in available
+    ):
+        adopted.add("0010_event_schema_bindings.sql")
+
     if adopted:
         with connection.transaction():
             for version in sorted(adopted):
