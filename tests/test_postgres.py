@@ -943,3 +943,47 @@ def test_duplicate_delivery_crash_window_against_real_destination(postgres, monk
         server.server_close()
         server_thread.join(timeout=5)
         assert not server_thread.is_alive()
+
+
+def test_terminal_at_partial_index_used_by_retention_explain(postgres, monkeypatch):
+    """Verify EXPLAIN uses ix_events_terminal_retention on a realistic seeded table."""
+    monkeypatch.setattr(worker, "SessionLocal", postgres)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 7)
+
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=30)
+    recent = now - timedelta(days=1)
+
+    with postgres() as db, db.begin():
+        rows = [
+            Event(
+                event_type="seed.old" if i < 20 else "seed.recent",
+                payload={"i": i},
+                status="delivered",
+                created_at=old if i < 20 else recent,
+                delivered_at=old + timedelta(seconds=i) if i < 20 else recent + timedelta(seconds=i),
+                terminal_at=old + timedelta(seconds=i) if i < 20 else recent + timedelta(seconds=i),
+            )
+            for i in range(1000)
+        ]
+        db.add_all(rows)
+
+    cutoff = now - timedelta(days=7)
+    with postgres() as db:
+        db.execute(text("ANALYZE events"))
+        plan_lines = db.execute(
+            text(
+                "EXPLAIN SELECT id FROM events "
+                "WHERE status IN ('delivered', 'failed') "
+                "AND terminal_at IS NOT NULL "
+                "AND terminal_at <= :cutoff "
+                "ORDER BY terminal_at, id LIMIT 10"
+            ),
+            {"cutoff": cutoff},
+        ).scalars().all()
+        plan = "\n".join(plan_lines)
+        assert "ix_events_terminal_retention" in plan, plan
+
+    assert worker.cleanup_terminal_events(now=now, batch_size=10) == 10
+    assert worker.cleanup_terminal_events(now=now, batch_size=20) == 10
+    assert worker.cleanup_terminal_events(now=now, batch_size=20) == 0

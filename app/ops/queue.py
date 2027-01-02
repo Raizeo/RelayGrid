@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, load_only
 
 from app.db.models import DeliveryAttempt, Event
 from app.delivery.errors import DeliveryErrorCode
+from app.delivery.state import transition_attempt, transition_event
 from app.worker import main as worker
 
 EVENT_STATUSES = ("pending", "processing", "retry_scheduled", "delivered", "failed")
@@ -22,6 +23,7 @@ EVENT_COLUMNS = (
     Event.next_attempt_at,
     Event.last_error,
     Event.error_code,
+    Event.terminal_at,
 )
 TOP_ERROR_CODES = 10
 MIGRATIONS = Path(__file__).resolve().parents[2] / "migrations"
@@ -121,7 +123,7 @@ def _release(db: Session, event: Any, now: datetime) -> None:
     )
     for attempt in attempts:
         started_at = worker.aware_utc(attempt.started_at)
-        attempt.status = "interrupted"
+        transition_attempt(attempt, "interrupted")
         attempt.error = "Worker lease expired before attempt completed"
         attempt.error_code = DeliveryErrorCode.LEASE_EXPIRED
         attempt.completed_at = max(now, started_at)
@@ -129,14 +131,14 @@ def _release(db: Session, event: Any, now: datetime) -> None:
 
     event.processing_started_at = None
     if event.attempts >= worker.MAX_ATTEMPTS:
-        event.status = "failed"
+        transition_event(event, "failed", terminal_at=now)
         event.last_error = (
             event.last_error or "Maximum delivery attempts exhausted after worker interruption"
         )
         event.error_code = DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
         event.next_attempt_at = None
     else:
-        event.status = "retry_scheduled"
+        transition_event(event, "retry_scheduled")
         event.error_code = DeliveryErrorCode.LEASE_EXPIRED
         event.next_attempt_at = now
 

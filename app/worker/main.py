@@ -23,6 +23,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
+from app.delivery.state import (
+    TERMINAL_EVENT_STATUSES,
+    transition_attempt,
+    transition_event,
+)
 from app.delivery.network_policy import (
     NetworkPolicy,
     NetworkPolicyError,
@@ -276,7 +281,7 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                 ).all()
                 for previous in stale_attempts:
                     started_at = aware_utc(previous.started_at)
-                    previous.status = "interrupted"
+                    transition_attempt(previous, "interrupted")
                     previous.error = "Worker lease expired before attempt completed"
                     previous.error_code = DeliveryErrorCode.LEASE_EXPIRED
                     previous.completed_at = max(effective_now, started_at)
@@ -286,7 +291,7 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                     interrupted_count += 1
 
             if event.attempts >= MAX_ATTEMPTS:
-                event.status = "failed"
+                transition_event(event, "failed", terminal_at=effective_now)
                 event.last_error = event.last_error or "Maximum delivery attempts exhausted after worker interruption"
                 event.error_code = DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
                 event.processing_started_at = None
@@ -295,7 +300,7 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                 continue
 
             event.attempts += 1
-            event.status = "processing"
+            transition_event(event, "processing")
             if is_reclaimed:
                 event.error_code = DeliveryErrorCode.LEASE_EXPIRED
             event.processing_started_at = effective_now
@@ -328,13 +333,70 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     return claimed
 
 
+def backfill_terminal_at(
+    batch_size: int = 500,
+    *,
+    max_batches: int | None = None,
+) -> int:
+    """Populate ``events.terminal_at`` for legacy terminal rows in bounded batches.
+
+    Each batch locks only ``batch_size`` rows using ``SKIP LOCKED`` so ingestion
+    and active workers are never blocked by a table-wide update.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    if max_batches is not None and max_batches < 1:
+        raise ValueError("max_batches must be at least 1")
+
+    updated = 0
+    batches = 0
+    while max_batches is None or batches < max_batches:
+        with SessionLocal() as db, db.begin():
+            candidates = db.scalars(
+                select(Event)
+                .where(
+                    Event.status.in_(TERMINAL_EVENT_STATUSES),
+                    Event.terminal_at.is_(None),
+                )
+                .order_by(Event.created_at, Event.id)
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
+            ).all()
+            if not candidates:
+                break
+
+            failed_ids = [event.id for event in candidates if event.status == "failed"]
+            last_completed: dict[UUID, datetime] = {}
+            if failed_ids:
+                rows = db.execute(
+                    select(DeliveryAttempt.event_id, func.max(DeliveryAttempt.completed_at))
+                    .where(DeliveryAttempt.event_id.in_(failed_ids))
+                    .group_by(DeliveryAttempt.event_id)
+                ).all()
+                last_completed = {
+                    event_id: completed_at
+                    for event_id, completed_at in rows
+                    if completed_at is not None
+                }
+
+            for event in candidates:
+                if event.status == "delivered":
+                    event.terminal_at = event.delivered_at or event.created_at
+                else:
+                    event.terminal_at = last_completed.get(event.id) or event.created_at
+            updated += len(candidates)
+        batches += 1
+    return updated
+
+
 def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None = None) -> int:
     """Delete one bounded batch of terminal events past the configured retention age.
 
-    Delivered events age from ``delivered_at``; failed events age from the most
-    recent completed delivery attempt. Legacy terminal rows without those
-    timestamps fall back to ``created_at``. Event row locks with SKIP LOCKED
-    let multiple PostgreSQL workers clean independent batches concurrently.
+    Primary path uses the partial index ``ix_events_terminal_retention`` on
+    ``events.terminal_at`` with no correlated subquery. If batch capacity
+    remains, a rollout fallback handles legacy terminal rows whose
+    ``terminal_at`` has not yet been backfilled. Event row locks with
+    ``SKIP LOCKED`` let multiple PostgreSQL workers clean independent batches.
     """
     if EVENT_RETENTION_DAYS <= 0:
         return 0
@@ -346,23 +408,43 @@ def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None 
     with SessionLocal() as db, db.begin():
         effective_now = aware_utc(now) if now is not None else _db_now(db)
         cutoff = effective_now - timedelta(days=EVENT_RETENTION_DAYS)
-        last_completed_at = (
-            select(func.max(DeliveryAttempt.completed_at))
-            .where(DeliveryAttempt.event_id == Event.id)
-            .correlate(Event)
-            .scalar_subquery()
+        candidates = list(
+            db.scalars(
+                select(Event)
+                .where(
+                    Event.status.in_(TERMINAL_EVENT_STATUSES),
+                    Event.terminal_at.is_not(None),
+                    Event.terminal_at <= cutoff,
+                )
+                .order_by(Event.terminal_at, Event.id)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            ).all()
         )
-        terminal_at = case(
-            (Event.status == "delivered", func.coalesce(Event.delivered_at, Event.created_at)),
-            else_=func.coalesce(last_completed_at, Event.created_at),
-        )
-        candidates = db.scalars(
-            select(Event)
-            .where(Event.status.in_(("delivered", "failed")), terminal_at <= cutoff)
-            .order_by(terminal_at, Event.id)
-            .limit(limit)
-            .with_for_update(skip_locked=True)
-        ).all()
+        remaining = limit - len(candidates)
+        if remaining > 0:
+            last_completed_at = (
+                select(func.max(DeliveryAttempt.completed_at))
+                .where(DeliveryAttempt.event_id == Event.id)
+                .correlate(Event)
+                .scalar_subquery()
+            )
+            legacy_terminal_at = case(
+                (Event.status == "delivered", func.coalesce(Event.delivered_at, Event.created_at)),
+                else_=func.coalesce(last_completed_at, Event.created_at),
+            )
+            legacy_candidates = db.scalars(
+                select(Event)
+                .where(
+                    Event.status.in_(TERMINAL_EVENT_STATUSES),
+                    Event.terminal_at.is_(None),
+                    legacy_terminal_at <= cutoff,
+                )
+                .order_by(legacy_terminal_at, Event.id)
+                .limit(remaining)
+                .with_for_update(skip_locked=True)
+            ).all()
+            candidates.extend(legacy_candidates)
         event_ids = [event.id for event in candidates]
         if event_ids:
             # Explicitly remove attempts as well as relying on PostgreSQL's
@@ -525,8 +607,8 @@ def send_and_record(
 
         if error is None:
             outcome = "delivered"
-            attempt.status = "delivered"
-            event.status = "delivered"
+            transition_attempt(attempt, "delivered")
+            transition_event(event, "delivered", terminal_at=now)
             event.error_code = None
             event.delivered_at = now
             event.next_attempt_at = None
@@ -538,15 +620,15 @@ def send_and_record(
             if upstream_retry_at is not None and upstream_retry_at > retry_at:
                 retry_at = upstream_retry_at
             retry_at = max(retry_at, completed_at)
-            attempt.status = "retry_scheduled"
+            transition_attempt(attempt, "retry_scheduled")
             attempt.next_retry_at = retry_at
-            event.status = "retry_scheduled"
+            transition_event(event, "retry_scheduled")
             event.error_code = error_code
             event.next_attempt_at = retry_at
         else:
             outcome = "failed"
-            attempt.status = "failed"
-            event.status = "failed"
+            transition_attempt(attempt, "failed")
+            transition_event(event, "failed", terminal_at=now)
             event.error_code = (
                 DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
                 if retryable and event.attempts >= MAX_ATTEMPTS
