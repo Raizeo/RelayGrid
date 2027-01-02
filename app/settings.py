@@ -25,7 +25,6 @@ class SettingsError(ValueError):
     """Raised when required configuration is missing or a setting fails validation."""
 
 
-@dataclass(frozen=True)
 def _redact_database_url(url: str) -> str:
     try:
         return make_url(url).render_as_string(hide_password=True)
@@ -35,12 +34,6 @@ def _redact_database_url(url: str) -> str:
 
 @dataclass(frozen=True)
 class DatabaseSettings:
-    """Database connection and SQLAlchemy pool settings."""
-
-    url: str
-    pool_size: int = 5
-    max_overflow: int = 10
-    pool_recycle_seconds: int = 1800
 
     def __repr__(self) -> str:
         safe_url = _redact_database_url(self.url)
@@ -260,6 +253,7 @@ def _parse_cors_origins(
     if not origins:
         raise SettingsError(f"{name} must contain at least one valid origin")
     return tuple(origins)
+
 
 def _parse_allowed_hosts(
     env: Mapping[str, str],
