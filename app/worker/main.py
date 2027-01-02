@@ -45,6 +45,7 @@ from app.metrics import (
     metrics_enabled,
 )
 from app.settings import SettingsError, get_settings
+from app.url_utils import sanitize_target_origin
 
 _settings = get_settings()
 _worker_settings = _settings.worker
@@ -94,6 +95,7 @@ class JsonFormatter(logging.Formatter):
             "duration_ms",
             "error",
             "delivery_url",
+            "delivery_target_origin",
             "signing_enabled",
             "custom_ca_enabled",
             "tls_client_cert_enabled",
@@ -686,11 +688,55 @@ def _drain_futures(pool: ThreadPoolExecutor, futures: list[Future[Any]]) -> bool
 
 
 
+def validate_worker_preflight(
+    policy: NetworkPolicy | None = None,
+    *,
+    delivery_url: str | None = None,
+    check_schema: bool = True,
+) -> None:
+    """Fail fast before polling if DELIVERY_URL violates policy or schema is missing.
+
+    Static URL validation runs with `resolve_dns=False` so transient DNS hiccups
+    do not crash-loop a healthy worker; DNS validation and pinning still happen
+    on every connection inside `SSRFProtectedTransport`.
+    """
+    active_policy = policy if policy is not None else build_network_policy()
+    target_url = DELIVERY_URL if delivery_url is None else delivery_url
+    active_policy.validate_url(target_url, resolve_dns=False)
+
+    if not check_schema:
+        return
+
+    try:
+        with SessionLocal() as db:
+            db.execute(
+                text(
+                    "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
+                    "last_error, error_code, created_at, delivered_at, "
+                    "processing_started_at, traceparent, payload_sha256 "
+                    "FROM events LIMIT 0"
+                )
+            )
+            db.execute(
+                text(
+                    "SELECT id, event_id, attempt_number, status, started_at, completed_at, "
+                    "response_status, error, error_code, duration_ms, next_retry_at "
+                    "FROM delivery_attempts LIMIT 0"
+                )
+            )
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "Worker database schema is missing or outdated; run "
+            "`python -m app.db.migrate` before starting the worker."
+        ) from exc
+
+
 def run_worker() -> None:
+    validate_worker_preflight()
     logger.info(
         "worker_started",
         extra={
-            "delivery_url": DELIVERY_URL,
+            "delivery_target_origin": sanitize_target_origin(DELIVERY_URL),
             "signing_enabled": DELIVERY_SIGNING_SECRET is not None,
             "custom_ca_enabled": DELIVERY_CA_BUNDLE_PATH is not None,
             "tls_client_cert_enabled": (
