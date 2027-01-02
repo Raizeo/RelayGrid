@@ -121,7 +121,7 @@ def build_error_response(
     )
 
 
-def _sanitize_validation_errors(errors: list[dict[str, Any]]) -> list[ErrorDetail]:
+def sanitize_validation_errors(errors: list[dict[str, Any]]) -> list[ErrorDetail]:
     """Extract safe validation metadata without exposing raw submitted values."""
     sanitized: list[ErrorDetail] = []
     for err in errors:
@@ -135,6 +135,9 @@ def _sanitize_validation_errors(errors: list[dict[str, Any]]) -> list[ErrorDetai
             )
         )
     return sanitized
+
+
+_sanitize_validation_errors = sanitize_validation_errors
 
 
 def _extract_http_exception_details(
@@ -196,7 +199,11 @@ def register_error_handlers(app: FastAPI) -> None:
         )
 
 
-def install_error_openapi_schema(app: FastAPI) -> None:
+def install_error_openapi_schema(
+    app: FastAPI,
+    *,
+    extra_models: dict[str, type[BaseModel]] | None = None,
+) -> None:
     """Ensure OpenAPI documents ErrorEnvelope and replaces FastAPI's HTTPValidationError."""
 
     def custom_openapi():
@@ -212,13 +219,17 @@ def install_error_openapi_schema(app: FastAPI) -> None:
         components = schema.setdefault("components", {})
         schemas = components.setdefault("schemas", {})
 
-        envelope_schema = ErrorEnvelope.model_json_schema(
-            ref_template="#/components/schemas/{model}"
-        )
-        defs = envelope_schema.pop("$defs", {})
-        for def_name, def_schema in defs.items():
-            schemas[def_name] = def_schema
-        schemas["ErrorEnvelope"] = envelope_schema
+        models_to_register: dict[str, type[BaseModel]] = {"ErrorEnvelope": ErrorEnvelope}
+        if extra_models:
+            models_to_register.update(extra_models)
+        for model_name, model_cls in models_to_register.items():
+            model_schema = model_cls.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            defs = model_schema.pop("$defs", {})
+            for def_name, def_schema in defs.items():
+                schemas[def_name] = def_schema
+            schemas[model_name] = model_schema
 
         schemas.pop("HTTPValidationError", None)
         schemas.pop("ValidationError", None)

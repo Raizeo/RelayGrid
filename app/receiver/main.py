@@ -11,14 +11,15 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
+import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import String, and_, cast, func, or_, select, text
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import telemetry
@@ -38,10 +39,13 @@ from app.metrics import (
 )
 from app.receiver.console_api import create_console_router
 from app.receiver.errors import (
+    ErrorCode,
+    ErrorDetail,
     ErrorEnvelope,
     install_error_openapi_schema,
     register_error_handlers,
     resolve_request_id,
+    sanitize_validation_errors,
 )
 from app.receiver.schema_api import (
     MAX_VERSION,
@@ -75,6 +79,7 @@ handler.setFormatter(JsonFormatter())
 logging.basicConfig(level=_settings.log_level, handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
 MAX_EVENT_PAYLOAD_BYTES = _settings.api.max_event_payload_bytes
+MAX_EVENT_BATCH_SIZE = _settings.api.max_event_batch_size
 
 IDEMPOTENCY_KEY_PATTERN = r"[A-Za-z0-9._:-]{1,255}"
 
@@ -200,7 +205,7 @@ class MetricsMiddleware:
             state = scope.get("state", {})
             if (
                 method == "POST"
-                and route_path == "/v1/events"
+                and route_path in ("/v1/events", "/v1/events/batch")
                 and not state.get("ingestion_metric_recorded")
             ):
                 if 400 <= status_code < 500:
@@ -243,7 +248,6 @@ AUDIT_METADATA_ALLOWLIST = {
 
 
 register_error_handlers(app)
-install_error_openapi_schema(app)
 
 
 class EventCreate(BaseModel):
@@ -283,6 +287,50 @@ class EventCreate(BaseModel):
                 "Event payload exceeds configured size limit",
             )
         return payload
+
+
+BatchItemOutcome = Literal["accepted", "duplicate", "conflict", "rejected", "error"]
+
+
+class EventBatchItem(EventCreate):
+    idempotency_key: str | None = Field(default=None, pattern=rf"^{IDEMPOTENCY_KEY_PATTERN}$")
+
+
+class EventBatchCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[EventBatchItem] = Field(min_length=1)
+
+
+class EventBatchItemError(BaseModel):
+    code: ErrorCode
+    message: str
+    details: list[ErrorDetail] | None = None
+
+
+class EventBatchItemResult(BaseModel):
+    index: int = Field(ge=0)
+    outcome: BatchItemOutcome
+    event_id: UUID | None = None
+    status_code: int
+    error: EventBatchItemError | None = None
+
+
+class EventBatchSummary(BaseModel):
+    total: int
+    accepted: int
+    duplicate: int
+    conflict: int
+    rejected: int
+    error: int
+
+
+class EventBatchResponse(BaseModel):
+    summary: EventBatchSummary
+    results: list[EventBatchItemResult]
+
+
+install_error_openapi_schema(app, extra_models={"EventBatchCreate": EventBatchCreate})
 
 
 class EventResponse(BaseModel):
@@ -571,6 +619,303 @@ def create_event(
     record_ingestion("accepted")
     logger.info("event_accepted", extra={"fields": {"event_id": str(event.id), "request_id": request_id}})
     return event_response(event)
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _batch_item_validation_result(index: int, exc: ValidationError) -> EventBatchItemResult:
+    errors = list(exc.errors())
+    for err in errors:
+        if err.get("type") == "payload_too_large":
+            return EventBatchItemResult(
+                index=index,
+                outcome="rejected",
+                status_code=413,
+                error=EventBatchItemError(
+                    code=ErrorCode.PAYLOAD_TOO_LARGE,
+                    message="Event payload exceeds configured size limit",
+                ),
+            )
+    return EventBatchItemResult(
+        index=index,
+        outcome="rejected",
+        status_code=422,
+        error=EventBatchItemError(
+            code=ErrorCode.VALIDATION_ERROR,
+            message="Event validation failed",
+            details=sanitize_validation_errors(errors),
+        ),
+    )
+
+
+def _ingest_batch_item(
+    db: Session,
+    *,
+    index: int,
+    raw_item: Any,
+    request_id: str,
+) -> EventBatchItemResult:
+    try:
+        item = EventBatchItem.model_validate(raw_item)
+    except ValidationError as exc:
+        return _batch_item_validation_result(index, exc)
+
+    def reuse(existing: Event) -> EventBatchItemResult:
+        fields = {"event_id": str(existing.id), "request_id": request_id, "batch_index": index}
+        if not idempotent_event_matches(existing, item):
+            logger.warning("event_idempotency_conflict", extra={"fields": fields})
+            return EventBatchItemResult(
+                index=index,
+                outcome="conflict",
+                status_code=409,
+                error=EventBatchItemError(
+                    code=ErrorCode.CONFLICT,
+                    message="Idempotency key already used with a different event payload",
+                ),
+            )
+        logger.info("event_duplicate", extra={"fields": fields})
+        return EventBatchItemResult(
+            index=index,
+            outcome="duplicate",
+            event_id=existing.id,
+            status_code=200,
+        )
+
+    try:
+        if item.idempotency_key:
+            existing = db.scalar(select(Event).where(Event.idempotency_key == item.idempotency_key))
+            if existing:
+                return reuse(existing)
+
+        schema_version = None
+        if item.schema_id is not None:
+            try:
+                schema_version = validate_against_schema(
+                    db, item.schema_id, item.schema_version, item.payload
+                )
+            except HTTPException as exc:
+                details = (
+                    sanitize_validation_errors(exc.detail)
+                    if isinstance(exc.detail, list)
+                    else None
+                )
+                message = (
+                    exc.detail
+                    if isinstance(exc.detail, str) and exc.detail.strip()
+                    else "Event schema validation failed"
+                )
+                return EventBatchItemResult(
+                    index=index,
+                    outcome="rejected",
+                    status_code=exc.status_code,
+                    error=EventBatchItemError(
+                        code=ErrorCode.VALIDATION_ERROR,
+                        message=message,
+                        details=details,
+                    ),
+                )
+    except OperationalError:
+        db.rollback()
+        raise
+
+    event = Event(
+        schema_id=item.schema_id,
+        schema_version=schema_version,
+        event_type=item.event_type,
+        payload=item.payload,
+        idempotency_key=item.idempotency_key,
+        request_id=request_id,
+        payload_sha256=payload_sha256(item.payload),
+    )
+    try:
+        save_event(db, event)
+    except IntegrityError:
+        db.rollback()
+        if item.idempotency_key:
+            existing = db.scalar(select(Event).where(Event.idempotency_key == item.idempotency_key))
+            if existing:
+                return reuse(existing)
+        logger.exception(
+            "event_persist_failed",
+            extra={"fields": {"request_id": request_id, "batch_index": index}},
+        )
+        return EventBatchItemResult(
+            index=index,
+            outcome="error",
+            status_code=500,
+            error=EventBatchItemError(
+                code=ErrorCode.INTERNAL_ERROR,
+                message="Failed to persist event",
+            ),
+        )
+    except OperationalError:
+        db.rollback()
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception(
+            "event_persist_failed",
+            extra={"fields": {"request_id": request_id, "batch_index": index}},
+        )
+        return EventBatchItemResult(
+            index=index,
+            outcome="error",
+            status_code=500,
+            error=EventBatchItemError(
+                code=ErrorCode.INTERNAL_ERROR,
+                message="Failed to persist event",
+            ),
+        )
+
+    logger.info(
+        "event_accepted",
+        extra={"fields": {"event_id": str(event.id), "request_id": request_id, "batch_index": index}},
+    )
+    return EventBatchItemResult(
+        index=index,
+        outcome="accepted",
+        event_id=event.id,
+        status_code=202,
+    )
+
+
+def _process_batch(
+    db: Session,
+    raw_items: list[Any],
+    request_id: str,
+) -> list[EventBatchItemResult]:
+    results: list[EventBatchItemResult] = []
+    for index, raw_item in enumerate(raw_items):
+        result = _ingest_batch_item(db, index=index, raw_item=raw_item, request_id=request_id)
+        if metrics_enabled():
+            EVENTS_INGESTED_TOTAL.labels(outcome=result.outcome).inc()
+        results.append(result)
+    return results
+
+
+@app.post(
+    "/v1/events/batch",
+    response_model=EventBatchResponse,
+    status_code=202,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"$ref": "#/components/schemas/EventBatchCreate"}
+                }
+            },
+        }
+    },
+    responses={
+        200: {"model": EventBatchResponse, "description": "All items accepted or deduplicated"},
+        202: {"model": EventBatchResponse, "description": "All items accepted"},
+        207: {"model": EventBatchResponse, "description": "Batch processed with partial outcomes"},
+        401: {"model": ErrorEnvelope},
+        413: {"model": ErrorEnvelope},
+        422: {"model": ErrorEnvelope},
+        503: {"model": ErrorEnvelope},
+    },
+)
+async def batch_create_events(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_api_key),
+):
+    """Ingest a bounded batch of events with independent per-item outcomes.
+
+    Each item is validated and persisted in its own short transaction so an invalid
+    item or idempotency conflict does not roll back accepted siblings. A database
+    outage returns 503; callers should retry with a per-item ``idempotency_key``
+    because earlier items in the batch may already have been committed.
+    """
+    request_id = request_id_for(request)
+    response.headers["X-Request-ID"] = request_id
+
+    raw_bytes = await request.body()
+    try:
+        envelope = json.loads(raw_bytes, parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "json_invalid",
+                    "loc": ["body"],
+                    "msg": "Request body must be valid RFC 8259 JSON",
+                }
+            ],
+        ) from None
+
+    if not isinstance(envelope, dict):
+        raise HTTPException(
+            status_code=422,
+            detail=[{"type": "dict_type", "loc": ["body"], "msg": "Input should be a valid dictionary"}],
+        )
+    extra_keys = sorted(set(envelope) - {"items"})
+    if extra_keys:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {"type": "extra_forbidden", "loc": ["body", key], "msg": "Extra inputs are not permitted"}
+                for key in extra_keys
+            ],
+        )
+    if "items" not in envelope:
+        raise HTTPException(
+            status_code=422,
+            detail=[{"type": "missing", "loc": ["body", "items"], "msg": "Field required"}],
+        )
+    raw_items = envelope["items"]
+    if not isinstance(raw_items, list):
+        raise HTTPException(
+            status_code=422,
+            detail=[{"type": "list_type", "loc": ["body", "items"], "msg": "Input should be a valid list"}],
+        )
+    if len(raw_items) == 0:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "too_short",
+                    "loc": ["body", "items"],
+                    "msg": "Batch must contain at least one event",
+                }
+            ],
+        )
+    if len(raw_items) > MAX_EVENT_BATCH_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Event batch exceeds configured limit of {MAX_EVENT_BATCH_SIZE} items",
+        )
+
+    request.state.ingestion_metric_recorded = True
+    try:
+        results = await anyio.to_thread.run_sync(_process_batch, db, raw_items, request_id)
+    except OperationalError:
+        if metrics_enabled():
+            EVENTS_INGESTED_TOTAL.labels(outcome="error").inc()
+        logger.exception("event_batch_db_unavailable", extra={"fields": {"request_id": request_id}})
+        raise HTTPException(status_code=503, detail="Database unavailable") from None
+
+    counts = {"accepted": 0, "duplicate": 0, "conflict": 0, "rejected": 0, "error": 0}
+    for result in results:
+        counts[result.outcome] += 1
+
+    if counts["conflict"] or counts["rejected"] or counts["error"]:
+        response.status_code = 207
+    elif counts["duplicate"]:
+        response.status_code = 200
+    else:
+        response.status_code = 202
+
+    return EventBatchResponse(
+        summary=EventBatchSummary(total=len(results), **counts),
+        results=results,
+    )
 
 
 def _normalize_event_timestamp(value: datetime | None, field_name: str) -> datetime | None:

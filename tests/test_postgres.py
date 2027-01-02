@@ -943,3 +943,34 @@ def test_duplicate_delivery_crash_window_against_real_destination(postgres, monk
         server.server_close()
         server_thread.join(timeout=5)
         assert not server_thread.is_alive()
+
+
+def test_concurrent_batch_ingestion_enforces_idempotency(postgres):
+    """Two simultaneous batches sharing keys produce one accepted and one duplicate/conflict."""
+    barrier = Barrier(2)
+
+    def send_batch(items):
+        with postgres() as db:
+            barrier.wait(timeout=5)
+            return receiver._process_batch(db, items, f"pg-batch-{uuid4().hex[:8]}")
+
+    batch_a = [
+        {"event_type": "order.created", "payload": {"id": 1, "ok": True}, "idempotency_key": "pg-b-eq"},
+        {"event_type": "order.created", "payload": {"id": 2}, "idempotency_key": "pg-b-diff"},
+    ]
+    batch_b = [
+        {"event_type": "order.created", "payload": {"ok": True, "id": 1}, "idempotency_key": "pg-b-eq"},
+        {"event_type": "order.created", "payload": {"id": 999}, "idempotency_key": "pg-b-diff"},
+    ]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        res_a, res_b = list(executor.map(send_batch, (batch_a, batch_b)))
+
+    eq_outcomes = sorted([res_a[0].outcome, res_b[0].outcome])
+    assert eq_outcomes == ["accepted", "duplicate"]
+    assert res_a[0].event_id == res_b[0].event_id
+
+    diff_outcomes = sorted([res_a[1].outcome, res_b[1].outcome])
+    assert diff_outcomes == ["accepted", "conflict"]
+
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 2

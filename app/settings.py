@@ -43,6 +43,7 @@ class ApiSettings:
     metrics_access: Literal["public", "api_key", "disabled"] = "public"
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
+    max_event_batch_size: int = 100
 
 
 @dataclass(frozen=True)
@@ -282,6 +283,7 @@ def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
         metrics_access=metrics_access,
         cors_origins=_parse_cors_origins(env),
         max_event_payload_bytes=_parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024),
+        max_event_batch_size=_parse_int(env, "MAX_EVENT_BATCH_SIZE", 100, min_value=1, max_value=1000),
     )
 
 

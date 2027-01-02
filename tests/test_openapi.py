@@ -30,6 +30,7 @@ def test_committed_openapi_is_current():
         "/ready": {"get"},
         "/metrics": {"get"},
         "/v1/events": {"get", "post"},
+        "/v1/events/batch": {"post"},
         "/v1/events/{event_id}": {"get"},
         "/v1/events/{event_id}/attempts": {"get"},
         "/v1/events/{event_id}/replay": {"post"},
