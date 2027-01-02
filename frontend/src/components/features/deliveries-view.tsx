@@ -22,7 +22,9 @@ const PAGE_SIZE = 25;
 export function DeliveriesView() {
   const { apiVersion, notify } = useApp();
   const [statusFilter, setStatusFilter] = useState<"all" | AttemptStatus>("all");
-  const [offset, setOffset] = useState(0);
+  const [cursorStack, setCursorStack] = useState<(string | null)[]>([null]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [attempts, setAttempts] = useState<ConsoleAttemptItem[]>([]);
   const [total, setTotal] = useState(0);
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
@@ -30,6 +32,8 @@ export function DeliveriesView() {
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const [selectedEvent, setSelectedEvent] = useState<ApiEvent | null>(null);
+  const cursor = cursorStack[cursorStack.length - 1] ?? null;
+  const pageIndex = cursorStack.length - 1;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -38,7 +42,7 @@ export function DeliveriesView() {
       listAllAttempts(
         {
           limit: PAGE_SIZE,
-          offset,
+          cursor: cursor ?? undefined,
           status: statusFilter === "all" ? undefined : statusFilter,
         },
         controller.signal,
@@ -49,6 +53,8 @@ export function DeliveriesView() {
         if (controller.signal.aborted) return;
         setAttempts(page.items);
         setTotal(page.total);
+        setHasMore(page.has_more);
+        setNextCursor(page.next_cursor);
         setSummary(analytics);
         setError("");
       })
@@ -61,7 +67,7 @@ export function DeliveriesView() {
       });
 
     return () => controller.abort();
-  }, [offset, statusFilter, reload, apiVersion]);
+  }, [cursor, statusFilter, reload, apiVersion]);
 
   const openEvent = async (eventId: string) => {
     try {
@@ -140,7 +146,7 @@ export function DeliveriesView() {
             value={statusFilter}
             onChange={(e) => {
               setStatusFilter(e.target.value as "all" | AttemptStatus);
-              setOffset(0);
+              setCursorStack([null]);
             }}
           >
             <option value="all">All outcomes</option>
@@ -212,22 +218,24 @@ export function DeliveriesView() {
 
         <div className="pagination">
           <span className="tabular">
-            {total === 0 ? "0 results" : `${offset + 1}–${Math.min(offset + PAGE_SIZE, total)} of ${total.toLocaleString()}`}
+            {total === 0 ? "0 results" : `${pageIndex * PAGE_SIZE + 1}–${Math.min(pageIndex * PAGE_SIZE + attempts.length, total)} of ${total.toLocaleString()}`}
           </span>
           <div style={{ display: "flex", gap: 6 }}>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              disabled={offset === 0 || loading}
-              onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+              disabled={cursorStack.length <= 1 || loading}
+              onClick={() => setCursorStack((stack) => stack.slice(0, -1))}
             >
               Previous
             </button>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              disabled={offset + PAGE_SIZE >= total || loading}
-              onClick={() => setOffset(offset + PAGE_SIZE)}
+              disabled={!hasMore || loading}
+              onClick={() => {
+                if (nextCursor) setCursorStack((stack) => [...stack, nextCursor]);
+              }}
             >
               Next
             </button>
