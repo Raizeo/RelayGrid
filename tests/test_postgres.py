@@ -2,10 +2,14 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import http.server
 from pathlib import Path
+import threading
 from threading import Barrier, Event as Signal
+from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi import HTTPException, Response
 from sqlalchemy import create_engine, event, func, inspect, select, text
@@ -223,7 +227,7 @@ def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres
     assert migrate() == []
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-assert versions == migration_versions()
+        assert versions == migration_versions()
         assert conn.execute(text("SELECT count(*) FROM events WHERE event_type = 'keep.me'")).scalar_one() == 1
         assert conn.execute(text("SELECT error_code FROM events WHERE event_type = 'keep.me'")).scalar_one() is None
     engine.dispose()
@@ -244,7 +248,7 @@ def test_failed_migration_rolls_back_and_is_not_recorded(postgres, migrate, tmp_
     assert "should_roll_back" not in inspect(engine).get_table_names()
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-assert versions == migration_versions()
+        assert versions == migration_versions()
 
 
 def test_concurrent_migration_runners_serialize_cleanly(postgres_url, migrate, tmp_path):
@@ -672,7 +676,11 @@ def test_migration_0005_succeeds_with_consistent_existing_records(postgres_url, 
                 {"id": uuid4(), "eid": event_id, "started": now, "completed": now + timedelta(seconds=1)},
             )
 
-        assert migrate(migration_dir=migrations_dir) == ["0005_timestamp_invariants.sql"]
+        assert migrate(migration_dir=migrations_dir) == [
+            "0005_payload_digest.sql",
+            "0005_replay_idempotency.sql",
+            "0005_timestamp_invariants.sql",
+        ]
         with engine.connect() as conn:
             constraints = {
                 row[0]
@@ -803,3 +811,135 @@ def test_migration_adds_the_registry_to_a_database_with_events(
         ).one()
     engine.dispose()
     assert tuple(row) == (None, None)
+
+
+def test_duplicate_delivery_crash_window_against_real_destination(postgres, monkeypatch):
+    """Reproduce the at-least-once crash window against a real local HTTP destination."""
+    received = []
+    received_lock = threading.Lock()
+
+    class DestinationHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length)
+            with received_lock:
+                received.append(
+                    SimpleNamespace(
+                        path=self.path,
+                        idempotency_key=self.headers.get("Idempotency-Key"),
+                        body=json.loads(raw_body.decode("utf-8")),
+                    )
+                )
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DestinationHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    monkeypatch.setattr(worker, "DELIVERY_URL", f"http://127.0.0.1:{port}/webhooks/destination")
+    monkeypatch.setattr(worker, "ALLOW_INSECURE_HTTP_DESTINATIONS", True)
+    monkeypatch.setattr(worker, "DELIVERY_ALLOWED_HOSTS", (f"127.0.0.1:{port}",))
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 5)
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+
+    crash_armed = True
+
+    def fail_outcome_commit(_session):
+        if crash_armed:
+            raise RuntimeError("simulated worker crash before outcome commit")
+
+    try:
+        first_now = datetime.now(timezone.utc)
+        with postgres() as db:
+            db_event = Event(event_type="order.created", payload={"id": "ord_crash_1"})
+            db.add(db_event)
+            db.commit()
+            event_id = db_event.id
+
+        claimed = worker.claim_events(now=first_now)
+        assert len(claimed) == 1
+        claimed_event_id, first_attempt_id = claimed[0]
+        assert claimed_event_id == event_id
+
+        # Accept and record the first HTTP delivery, then crash before committing the outcome.
+        event.listen(postgres, "before_commit", fail_outcome_commit)
+        with pytest.raises(RuntimeError, match="simulated worker crash"):
+            worker.deliver_event(event_id, first_attempt_id)
+        crash_armed = False
+        event.remove(postgres, "before_commit", fail_outcome_commit)
+
+        with received_lock:
+            assert len(received) == 1
+        with postgres() as db:
+            stored_event = db.get(Event, event_id)
+            first_attempt = db.get(DeliveryAttempt, first_attempt_id)
+            assert stored_event.status == "processing"
+            assert stored_event.attempts == 1
+            assert stored_event.delivered_at is None
+            assert first_attempt.status == "processing"
+
+        # Expire the processing lease and reclaim with a second worker.
+        reclaim_now = first_now + timedelta(seconds=worker.PROCESSING_LEASE + 1)
+        reclaimed = worker.claim_events(now=reclaim_now)
+        assert len(reclaimed) == 1
+        reclaimed_event_id, second_attempt_id = reclaimed[0]
+        assert reclaimed_event_id == event_id
+        assert second_attempt_id != first_attempt_id
+
+        worker.deliver_event(event_id, second_attempt_id)
+
+        # A stale completion from the interrupted first attempt must not overwrite the newer attempt.
+        stale_transport = httpx.MockTransport(lambda _request: httpx.Response(500))
+        with httpx.Client(transport=stale_transport) as stale_client:
+            stale_outcome = worker.send_and_record(
+                {"id": str(event_id), "event_type": "order.created", "payload": {"id": "ord_crash_1"}},
+                event_id,
+                first_attempt_id,
+                client=stale_client,
+            )
+        assert stale_outcome is None
+
+        with received_lock:
+            assert len(received) == 2
+            first_req, second_req = received
+
+        assert first_req.path == "/webhooks/destination"
+        assert second_req.path == "/webhooks/destination"
+        assert first_req.body["id"] == str(event_id)
+        assert second_req.body["id"] == str(event_id)
+        assert first_req.body == second_req.body
+        assert first_req.idempotency_key == str(event_id)
+        assert second_req.idempotency_key == str(event_id)
+
+        with postgres() as db:
+            stored_event = db.get(Event, event_id)
+            attempts = db.scalars(
+                select(DeliveryAttempt)
+                .where(DeliveryAttempt.event_id == event_id)
+                .order_by(DeliveryAttempt.attempt_number)
+            ).all()
+            assert stored_event.status == "delivered"
+            assert stored_event.attempts == 2
+            assert stored_event.delivered_at is not None
+            assert stored_event.processing_started_at is None
+            assert stored_event.last_error is None
+            assert [(a.attempt_number, a.status) for a in attempts] == [
+                (1, "interrupted"),
+                (2, "delivered"),
+            ]
+            assert attempts[0].completed_at is not None
+            assert "lease expired" in (attempts[0].error or "").lower()
+            assert attempts[1].response_status == 204
+            assert attempts[1].completed_at is not None
+    finally:
+        if event.contains(postgres, "before_commit", fail_outcome_commit):
+            event.remove(postgres, "before_commit", fail_outcome_commit)
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
+        assert not server_thread.is_alive()

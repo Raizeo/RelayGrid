@@ -43,7 +43,13 @@ def test_analytics_window_edges_and_latency(client, database, monkeypatch):
             end,
         ):
             db.add(
-                Event(event_type="order", payload={}, status="delivered", created_at=at)
+                Event(
+                    event_type="order",
+                    payload={},
+                    status="delivered",
+                    created_at=at,
+                    delivered_at=at,
+                )
             )
         db.flush()
         parent = db.query(Event).first()
@@ -53,6 +59,7 @@ def test_analytics_window_edges_and_latency(client, database, monkeypatch):
                     event_id=parent.id,
                     attempt_number=n,
                     started_at=start,
+                    completed_at=start,
                     status="interrupted" if n == 1 else "delivered",
                     duration_ms=duration,
                 )
@@ -62,6 +69,7 @@ def test_analytics_window_edges_and_latency(client, database, monkeypatch):
                 event_id=parent.id,
                 attempt_number=9,
                 started_at=end,
+                completed_at=end,
                 status="failed",
                 duration_ms=9999,
             )
@@ -93,6 +101,7 @@ def test_analytics_bounds_rows_with_tied_types_and_failures(
                     event_type=f"type-{i % 100:02}",
                     status="failed" if i % 2 else "delivered",
                     created_at=at,
+                    delivered_at=None if i % 2 else at,
                 )
                 for i in range(1, 1001)
             ],
@@ -104,6 +113,7 @@ def test_analytics_bounds_rows_with_tied_types_and_failures(
                     event_id=UUID(int=i),
                     attempt_number=1,
                     started_at=at,
+                    completed_at=at,
                     duration_ms=i,
                     status="delivered",
                 )

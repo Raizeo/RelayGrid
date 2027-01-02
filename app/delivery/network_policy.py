@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
 import ssl
+import stat
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -429,6 +431,107 @@ class PinnedNetworkBackend(SyncBackend):
         raise last_exc
 
 
+def _validate_readable_file(path: str, *, setting_name: str) -> str:
+    """Ensure a configured TLS file path exists, is a regular file, and is readable."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        raise NetworkPolicyError(
+            f"{setting_name} does not exist or is not accessible"
+        ) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise NetworkPolicyError(f"{setting_name} must be a regular file")
+    try:
+        with open(path, "rb"):
+            pass
+    except OSError:
+        raise NetworkPolicyError(f"{setting_name} is not readable") from None
+    return path
+
+
+def build_delivery_ssl_context(
+    *,
+    ca_bundle_path: str | None = None,
+    client_cert_path: str | None = None,
+    client_key_path: str | None = None,
+    client_key_password: str | None = None,
+) -> ssl.SSLContext | None:
+    """Build a fail-closed TLS 1.2+ SSLContext for custom CA bundles and/or mTLS.
+
+    Returns ``None`` when no custom TLS options are configured so callers retain
+    default system verification. Never disables certificate or hostname checks.
+    """
+    if not any(
+        (ca_bundle_path, client_cert_path, client_key_path, client_key_password)
+    ):
+        return None
+
+    if bool(client_cert_path) != bool(client_key_path):
+        raise NetworkPolicyError(
+            "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH "
+            "must both be set together"
+        )
+    if client_key_password is not None and not (client_cert_path and client_key_path):
+        raise NetworkPolicyError(
+            "DELIVERY_CLIENT_KEY_PASSWORD requires both "
+            "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH"
+        )
+
+    validated_ca = (
+        _validate_readable_file(ca_bundle_path, setting_name="DELIVERY_CA_BUNDLE_PATH")
+        if ca_bundle_path
+        else None
+    )
+    validated_cert = (
+        _validate_readable_file(
+            client_cert_path, setting_name="DELIVERY_CLIENT_CERT_PATH"
+        )
+        if client_cert_path
+        else None
+    )
+    validated_key = (
+        _validate_readable_file(
+            client_key_path, setting_name="DELIVERY_CLIENT_KEY_PATH"
+        )
+        if client_key_path
+        else None
+    )
+
+    try:
+        ctx = ssl.create_default_context(
+            ssl.Purpose.SERVER_AUTH,
+            cafile=validated_ca,
+        )
+    except (OSError, ssl.SSLError, ValueError):
+        raise NetworkPolicyError(
+            "Failed to load custom CA bundle from DELIVERY_CA_BUNDLE_PATH"
+        ) from None
+
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+
+    if validated_cert and validated_key:
+        # Use a non-interactive empty password callback when unset so OpenSSL
+        # fails closed instead of blocking on stdin for an encrypted key.
+        password: str | Callable[[], str] = (
+            client_key_password if client_key_password is not None else (lambda: "")
+        )
+        try:
+            ctx.load_cert_chain(
+                certfile=validated_cert,
+                keyfile=validated_key,
+                password=password,
+            )
+        except (OSError, ssl.SSLError, ValueError):
+            raise NetworkPolicyError(
+                "Failed to load mTLS client certificate or key from "
+                "DELIVERY_CLIENT_CERT_PATH and DELIVERY_CLIENT_KEY_PATH"
+            ) from None
+
+    return ctx
+
+
 class SSRFProtectedTransport(httpx.HTTPTransport):
     """HTTPX transport enforcing outbound scheme policy, IP checks, and DNS pinning."""
 
@@ -451,10 +554,15 @@ class SSRFProtectedTransport(httpx.HTTPTransport):
             max_keepalive_connections=20,
             keepalive_expiry=5.0,
         )
-        # Disable trust_env and proxies so HTTP_PROXY/HTTPS_PROXY cannot bypass SSRF checks.
-        super().__init__(
+        ssl_context = httpx.create_ssl_context(
             verify=verify,
             cert=cert,
+            trust_env=False,
+        )
+        # Disable trust_env and proxies so HTTP_PROXY/HTTPS_PROXY cannot bypass SSRF checks.
+        super().__init__(
+            verify=ssl_context,
+            cert=None,
             trust_env=False,
             http1=http1,
             http2=http2,
@@ -464,7 +572,6 @@ class SSRFProtectedTransport(httpx.HTTPTransport):
             retries=retries,
             socket_options=socket_options,
         )
-        ssl_context = httpx.create_ssl_context(verify=verify, cert=cert, trust_env=False)
         self._pool = httpcore.ConnectionPool(
             ssl_context=ssl_context,
             max_connections=effective_limits.max_connections,

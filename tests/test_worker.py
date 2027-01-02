@@ -175,9 +175,19 @@ def test_claim_and_successful_delivery_are_recorded(database, monkeypatch):
     assert len(claimed) == 1
     assert claimed[0][0] == event_id
 
-    transport = httpx.MockTransport(lambda request: httpx.Response(204))
+    captured_headers = []
+
+    def handler(request):
+        captured_headers.append(dict(request.headers))
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
     with httpx.Client(transport=transport) as client:
         worker.deliver_event(*claimed[0], client=client)
+
+    assert captured_headers == [
+        {**captured_headers[0], "idempotency-key": str(event_id)}
+    ]
 
     with database() as db:
         event = db.get(Event, event_id)
@@ -822,3 +832,129 @@ def test_delivery_signs_exact_bytes_only_when_configured(database, monkeypatch, 
     assert signature == "sha256=" + hmac.new(secret.encode(), request.content, hashlib.sha256).hexdigest()
     assert secret not in caplog.text
     assert signature.removeprefix("sha256=") not in caplog.text
+
+
+def test_worker_build_delivery_client_fails_closed_on_invalid_tls(
+    tmp_path, monkeypatch
+):
+    from app.settings import SettingsError
+
+    missing = str(tmp_path / "missing-ca.pem")
+    monkeypatch.setattr(worker, "DELIVERY_CA_BUNDLE_PATH", missing)
+    monkeypatch.setattr(worker, "DELIVERY_CLIENT_CERT_PATH", None)
+    monkeypatch.setattr(worker, "DELIVERY_CLIENT_KEY_PATH", None)
+    monkeypatch.setattr(worker, "DELIVERY_CLIENT_KEY_PASSWORD", "never-leak-pass")
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(worker, "start_worker_health_server", lambda: None)
+
+    claim_called = False
+
+    def fail_if_polled(**_kwargs):
+        nonlocal claim_called
+        claim_called = True
+        return []
+
+    monkeypatch.setattr(worker, "claim_events", fail_if_polled)
+    worker.stopping.clear()
+
+    with pytest.raises(SettingsError) as exc_info:
+        worker.run_worker()
+    assert "never-leak-pass" not in str(exc_info.value)
+    assert claim_called is False
+
+
+def test_worker_default_ssl_context_is_none(monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_CA_BUNDLE_PATH", None)
+    monkeypatch.setattr(worker, "DELIVERY_CLIENT_CERT_PATH", None)
+    monkeypatch.setattr(worker, "DELIVERY_CLIENT_KEY_PATH", None)
+    monkeypatch.setattr(worker, "DELIVERY_CLIENT_KEY_PASSWORD", None)
+    assert worker.build_ssl_context() is None
+    with worker.build_delivery_client() as client:
+        assert client._transport._pool._ssl_context.minimum_version is not None
+        assert client._transport._pool._ssl_context.check_hostname is True
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_worker_started_log_emits_tls_booleans_without_secrets(
+    monkeypatch, caplog, configured
+):
+    secret_ca = "/secret/path/ca-bundle.pem"
+    secret_cert = "/secret/path/client-cert.pem"
+    secret_key = "/secret/path/client-key.pem"
+    secret_pass = "ultra-secret-mtls-passphrase"
+
+    monkeypatch.setattr(worker, "DELIVERY_CA_BUNDLE_PATH", secret_ca if configured else None)
+    monkeypatch.setattr(
+        worker, "DELIVERY_CLIENT_CERT_PATH", secret_cert if configured else None
+    )
+    monkeypatch.setattr(
+        worker, "DELIVERY_CLIENT_KEY_PATH", secret_key if configured else None
+    )
+    monkeypatch.setattr(
+        worker, "DELIVERY_CLIENT_KEY_PASSWORD", secret_pass if configured else None
+    )
+
+    class FakeClient:
+        def __enter__(self):
+            worker.stopping.set()
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(worker, "start_worker_health_server", lambda: None)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _c: None)
+    worker.stopping.clear()
+
+    try:
+        with caplog.at_level(logging.INFO, logger="relaygrid.worker"):
+            worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    record = next(
+        rec for rec in caplog.records if rec.getMessage() == "worker_started"
+    )
+    payload = json.loads(worker.JsonFormatter().format(record))
+    assert payload["custom_ca_enabled"] is configured
+    assert payload["tls_client_cert_enabled"] is configured
+    rendered = json.dumps(payload)
+    for forbidden in (secret_ca, secret_cert, secret_key, secret_pass):
+        assert forbidden not in rendered
+
+
+def test_worker_records_tls_error_code_without_leaking_secrets(
+    database, monkeypatch, caplog
+):
+    import ssl
+
+    secret_pass = "never-log-this-passphrase"
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://hooks.example/webhook")
+    monkeypatch.setattr(worker, "DELIVERY_CLIENT_KEY_PASSWORD", secret_pass)
+    event_id = make_event(database)
+    claimed = worker.claim_events()
+
+    def raise_tls(request):
+        try:
+            raise ssl.SSLCertVerificationError("certificate verify failed")
+        except ssl.SSLCertVerificationError as exc:
+            raise httpx.ConnectError("TLS handshake failed", request=request) from exc
+
+    transport = httpx.MockTransport(raise_tls)
+    with caplog.at_level(logging.INFO, logger="relaygrid.worker"):
+        with httpx.Client(transport=transport) as client:
+            worker.deliver_event(*claimed[0], client=client)
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.scalar(
+            select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id)
+        )
+        assert event.error_code == "tls_error"
+        assert attempt.error_code == "tls_error"
+        assert secret_pass not in (event.last_error or "")
+        assert secret_pass not in (attempt.error or "")
+
+    assert secret_pass not in caplog.text

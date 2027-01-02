@@ -170,7 +170,6 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
         if _column_exists(connection, "events", "traceparent") and "0002_trace_context.sql" in available:
             adopted.add("0002_trace_context.sql")
         if (
-        if (
             _column_exists(connection, "events", "replay_idempotency_key")
             and _column_exists(connection, "events", "replay_source_id")
             and "0005_replay_idempotency.sql" in available
