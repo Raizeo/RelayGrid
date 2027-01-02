@@ -42,6 +42,13 @@ class Event(Base):
             ["event_schema_versions.schema_id", "event_schema_versions.version"],
             name="fk_events_schema_version",
         ),
+        Index(
+            "ix_events_terminal_retention",
+            "terminal_at",
+            "id",
+            postgresql_where=text("(status = 'delivered' OR status = 'failed') AND terminal_at IS NOT NULL"),
+            sqlite_where=text("(status = 'delivered' OR status = 'failed') AND terminal_at IS NOT NULL"),
+        ),
     )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -54,6 +61,7 @@ class Event(Base):
     error_code = mapped_column(String(32), nullable=True)
     created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     delivered_at = mapped_column(DateTime(timezone=True), nullable=True)
+    terminal_at = mapped_column(DateTime(timezone=True), nullable=True)
     idempotency_key = mapped_column(String(255), nullable=True, unique=True)
     request_id = mapped_column(String(64), nullable=True, index=True)
     processing_started_at = mapped_column(DateTime(timezone=True), nullable=True)
