@@ -21,6 +21,7 @@ A sample scrape config lives at [infrastructure/prometheus/prometheus.yml](../..
 - **API latency:** `histogram_quantile(0.95, sum(rate(relaygrid_http_request_duration_seconds_bucket[5m])) by (le, route))`.
 - **Delivery outcomes:** `rate(relaygrid_delivery_attempts_total[5m])` grouped by `outcome` (`delivered`, `retry_scheduled`, `failed`, `interrupted`).
 - **Delivery latency:** `histogram_quantile(0.95, sum(rate(relaygrid_delivery_duration_seconds_bucket[5m])) by (le, outcome))`.
+- **DNS lookups:** `rate(relaygrid_delivery_dns_lookups_total[5m])` grouped by `result` (`hit`, `miss`, `timeout`, `error`, `blocked`).
 - **Worker errors:** `rate(relaygrid_worker_delivery_errors_total[5m])` (should remain `0`).
 - **Queue depth:** `relaygrid_queue_events` by `status` (`pending`, `retry_scheduled`, `processing`, `failed`).
 - **Oldest due work:** `relaygrid_queue_oldest_due_age_seconds` by scheduled status. A value of `0` means that status has no due event.

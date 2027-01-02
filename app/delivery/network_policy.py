@@ -7,8 +7,13 @@ import os
 import socket
 import ssl
 import stat
+import threading
+import time
 import typing
+from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -21,6 +26,14 @@ from httpcore._exceptions import ConnectError, ConnectTimeout, map_exceptions
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 Resolver = Callable[[str, int], list[tuple[typing.Any, ...]]]
+
+DEFAULT_DNS_TIMEOUT_SECONDS = 5.0
+DEFAULT_DNS_CACHE_MAX_ENTRIES = 256
+DEFAULT_DNS_MAX_LOOKUPS = 8
+MAX_DNS_CACHE_TTL_SECONDS = 60.0
+
+# Every result passed to a policy's ``on_lookup`` callback.
+DNS_LOOKUP_RESULTS = ("hit", "miss", "timeout", "error", "blocked")
 
 BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
 
@@ -259,6 +272,91 @@ def _default_resolver(host: str, port: int) -> list[tuple[typing.Any, ...]]:
     return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
 
 
+class DNSTimeoutError(socket.gaierror):
+    """Raised when a DNS lookup does not finish in time.
+
+    As a ``gaierror`` it is retried and classified like any other DNS failure.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(socket.EAI_AGAIN, "DNS lookup timed out")
+
+
+class _BoundedResolver:
+    """Run lookups in daemon threads, with a deadline and a limit on their number.
+
+    ``getaddrinfo`` cannot be cancelled. A hanging lookup keeps its slot until it
+    returns, and while every slot is taken a new lookup only waits for its deadline.
+    Daemon threads do not delay the exit of the process.
+    """
+
+    def __init__(self, resolver: Resolver, max_lookups: int) -> None:
+        self._resolver = resolver
+        self._slots = threading.BoundedSemaphore(max_lookups)
+
+    def resolve(self, host: str, port: int, timeout: float) -> list[tuple[typing.Any, ...]]:
+        deadline = time.monotonic() + timeout
+        if not self._slots.acquire(timeout=max(0.0, timeout)):
+            raise DNSTimeoutError()
+
+        future: Future[list[tuple[typing.Any, ...]]] = Future()
+
+        def lookup() -> None:
+            try:
+                result = self._resolver(host, port)
+            except BaseException as exc:
+                self._slots.release()
+                future.set_exception(exc)
+            else:
+                self._slots.release()
+                future.set_result(result)
+
+        try:
+            threading.Thread(target=lookup, name="relaygrid-dns", daemon=True).start()
+        except BaseException:
+            self._slots.release()
+            raise
+
+        try:
+            return future.result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeoutError:
+            if future.done():  # finished just now, or the resolver itself timed out
+                return future.result()
+            raise DNSTimeoutError() from None
+
+
+class _DNSCache:
+    """Small thread-safe LRU cache of resolver answers with a fixed lifetime."""
+
+    def __init__(self, ttl: float, max_entries: int, clock: Callable[[], float]) -> None:
+        self._ttl = ttl
+        self._max_entries = max_entries
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[
+            tuple[str, int], tuple[float, tuple[ResolvedAddress, ...]]
+        ] = OrderedDict()
+
+    def get(self, key: tuple[str, int]) -> tuple[ResolvedAddress, ...] | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires_at, addresses = entry
+            if self._clock() >= expires_at:
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return addresses
+
+    def put(self, key: tuple[str, int], addresses: tuple[ResolvedAddress, ...]) -> None:
+        with self._lock:
+            self._entries[key] = (self._clock() + self._ttl, addresses)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+
 class NetworkPolicy:
     """Outbound destination policy enforcing schemes, IP ranges, and DNS pinning."""
 
@@ -268,10 +366,24 @@ class NetworkPolicy:
         allow_insecure_http: bool = False,
         allowed_hosts: tuple[str, ...] | list[str] = (),
         resolver: Resolver | None = None,
+        dns_timeout: float = DEFAULT_DNS_TIMEOUT_SECONDS,
+        dns_max_lookups: int = DEFAULT_DNS_MAX_LOOKUPS,
+        dns_cache_ttl: float = 0.0,
+        dns_cache_max_entries: int = DEFAULT_DNS_CACHE_MAX_ENTRIES,
+        on_lookup: Callable[[str], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """``on_lookup`` gets one of ``DNS_LOOKUP_RESULTS`` per lookup, never the host."""
         self.allow_insecure_http = allow_insecure_http
         self._allowlist = tuple(AllowlistEntry.parse(item) for item in allowed_hosts if item.strip())
-        self._resolver = resolver or _default_resolver
+        self._dns_timeout = dns_timeout
+        self._resolver = _BoundedResolver(resolver or _default_resolver, dns_max_lookups)
+        self._cache = (
+            _DNSCache(min(dns_cache_ttl, MAX_DNS_CACHE_TTL_SECONDS), dns_cache_max_entries, clock)
+            if dns_cache_ttl > 0
+            else None
+        )
+        self._on_lookup = on_lookup
 
     def is_host_allowed(self, host: str, port: int) -> bool:
         normalized = _normalize_hostname(host)
@@ -343,14 +455,56 @@ class NetworkPolicy:
             resolved_ips=tuple(item.ip for item in resolved),
         )
 
-    def resolve_and_validate(self, host: str, port: int) -> tuple[ResolvedAddress, ...]:
-        """Resolve host once and reject if any returned IP is disallowed."""
+    def _is_address_blocked(self, ip: IPAddress, *, host_allowed: bool) -> bool:
+        return not host_allowed and not self.is_ip_allowed(ip) and is_blocked_ip(ip)
+
+    def _record_lookup(self, result: str) -> None:
+        if self._on_lookup is not None:
+            self._on_lookup(result)
+
+    def resolve_and_validate(
+        self, host: str, port: int, *, timeout: float | None = None
+    ) -> tuple[ResolvedAddress, ...]:
+        """Resolve host once and reject if any returned IP is disallowed.
+
+        The lookup takes at most ``timeout`` or the policy's DNS timeout, whichever is
+        shorter. With the cache on, a recent answer is used if it still passes the policy.
+        """
         normalized = _normalize_hostname(host)
         host_allowed = self.is_host_allowed(normalized, port)
         if not host_allowed and normalized in BLOCKED_METADATA_HOSTS:
             raise SSRFBlockedError("Destination host is blocked by network policy")
 
-        raw_results = self._resolver(normalized, port)
+        key = (normalized, port)
+        if self._cache is not None:
+            cached = self._cache.get(key)
+            if cached is not None and not any(
+                self._is_address_blocked(item.ip, host_allowed=host_allowed) for item in cached
+            ):
+                self._record_lookup("hit")
+                return cached
+
+        limit = self._dns_timeout if timeout is None else min(timeout, self._dns_timeout)
+        try:
+            resolved = self._resolve_fresh(normalized, port, limit, host_allowed=host_allowed)
+        except SSRFBlockedError:
+            self._record_lookup("blocked")
+            raise
+        except DNSTimeoutError:
+            self._record_lookup("timeout")
+            raise
+        except Exception:
+            self._record_lookup("error")
+            raise
+        self._record_lookup("miss")
+        if self._cache is not None:
+            self._cache.put(key, resolved)
+        return resolved
+
+    def _resolve_fresh(
+        self, host: str, port: int, timeout: float, *, host_allowed: bool
+    ) -> tuple[ResolvedAddress, ...]:
+        raw_results = self._resolver.resolve(host, port, timeout)
         if not raw_results:
             raise ConnectError("DNS resolution returned no addresses")
 
@@ -363,7 +517,7 @@ class NetworkPolicy:
             ip_obj = parse_ip_literal(raw_ip)
             if ip_obj is None:
                 raise SSRFBlockedError("Destination resolved to an invalid IP address")
-            if not host_allowed and not self.is_ip_allowed(ip_obj) and is_blocked_ip(ip_obj):
+            if self._is_address_blocked(ip_obj, host_allowed=host_allowed):
                 raise SSRFBlockedError("Destination host resolved to a blocked network address")
             resolved.append(ResolvedAddress(family=family, ip=ip_obj, sockaddr=tuple(sockaddr)))
 
@@ -386,6 +540,8 @@ class PinnedNetworkBackend(SyncBackend):
         local_address: str | None = None,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> NetworkStream:
+        # One deadline for the lookup and every address together.
+        deadline = None if timeout is None else time.monotonic() + timeout
         options = list(socket_options) if socket_options is not None else []
         normalized = _normalize_hostname(host)
         host_allowed = self._policy.is_host_allowed(normalized, port)
@@ -402,15 +558,23 @@ class PinnedNetworkBackend(SyncBackend):
         else:
             exc_map = {socket.timeout: ConnectTimeout, OSError: ConnectError}
             with map_exceptions(exc_map):
-                candidates = self._policy.resolve_and_validate(normalized, port)
+                candidates = self._policy.resolve_and_validate(normalized, port, timeout=timeout)
 
         last_exc: Exception | None = None
-        for candidate in candidates:
+        for index, candidate in enumerate(candidates):
+            attempt_timeout: float | None = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    last_exc = last_exc or ConnectTimeout("timed out")
+                    break
+                # Share the rest of the time, so that one dead address cannot use all of it.
+                attempt_timeout = remaining / (len(candidates) - index)
             sock: socket.socket | None = None
             try:
                 sock = socket.socket(candidate.family, socket.SOCK_STREAM)
-                if timeout is not None:
-                    sock.settimeout(timeout)
+                if attempt_timeout is not None:
+                    sock.settimeout(attempt_timeout)
                 if local_address is not None:
                     sock.bind((local_address, 0))
                 sock.connect(candidate.sockaddr)

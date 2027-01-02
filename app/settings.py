@@ -13,7 +13,13 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from sqlalchemy.engine import URL
 
-from app.delivery.network_policy import AllowlistEntry, NetworkPolicyError
+from app.delivery.network_policy import (
+    DEFAULT_DNS_CACHE_MAX_ENTRIES,
+    DEFAULT_DNS_TIMEOUT_SECONDS,
+    MAX_DNS_CACHE_TTL_SECONDS,
+    AllowlistEntry,
+    NetworkPolicyError,
+)
 
 VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"})
 TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -53,6 +59,9 @@ class WorkerSettings:
     allow_insecure_http_destinations: bool = False
     delivery_allowed_hosts: tuple[str, ...] = ()
     delivery_timeout_seconds: float = 10.0
+    delivery_dns_timeout_seconds: float = DEFAULT_DNS_TIMEOUT_SECONDS
+    delivery_dns_cache_ttl_seconds: float = 0.0
+    delivery_dns_cache_max_entries: int = DEFAULT_DNS_CACHE_MAX_ENTRIES
     shutdown_grace_seconds: float = 20.0
     delivery_max_response_bytes: int = 65_536
     processing_lease_seconds: float = 60.0
@@ -295,6 +304,14 @@ def _parse_optional_path(env: Mapping[str, str], name: str) -> str | None:
 
 def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     delivery_timeout = _parse_float(env, "DELIVERY_TIMEOUT_SECONDS", 10.0, min_value=0.1)
+    # By default at least half of the connect time is left after a slow lookup.
+    dns_timeout = _parse_float(
+        env,
+        "DELIVERY_DNS_TIMEOUT_SECONDS",
+        min(DEFAULT_DNS_TIMEOUT_SECONDS, delivery_timeout / 2),
+        min_value=0.05,
+        max_value=delivery_timeout,
+    )
 
     poll_interval = _parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1)
     health_port = _parse_int(env, "WORKER_HEALTH_PORT", 9001, min_value=1, max_value=65535)
@@ -351,6 +368,21 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         ),
         delivery_allowed_hosts=_parse_allowed_hosts(env),
         delivery_timeout_seconds=delivery_timeout,
+        delivery_dns_timeout_seconds=dns_timeout,
+        delivery_dns_cache_ttl_seconds=_parse_float(
+            env,
+            "DELIVERY_DNS_CACHE_TTL_SECONDS",
+            0.0,
+            min_value=0.0,
+            max_value=MAX_DNS_CACHE_TTL_SECONDS,
+        ),
+        delivery_dns_cache_max_entries=_parse_int(
+            env,
+            "DELIVERY_DNS_CACHE_MAX_ENTRIES",
+            DEFAULT_DNS_CACHE_MAX_ENTRIES,
+            min_value=1,
+            max_value=10_000,
+        ),
         shutdown_grace_seconds=shutdown_grace,
         delivery_max_response_bytes=_parse_int(env, "DELIVERY_MAX_RESPONSE_BYTES", 65_536, min_value=0),
         processing_lease_seconds=processing_lease,
