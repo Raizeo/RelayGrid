@@ -201,6 +201,7 @@ Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_
     "started_at": "2026-12-29T05:00:01Z",
     "completed_at": "2026-12-29T05:00:01.142000Z",
     "response_status": 200,
+    "response_headers": {"content-type": "application/json", "x-request-id": "req-8f2c"},
     "error": null,
     "error_code": null,
     "duration_ms": 142,
@@ -540,6 +541,7 @@ attempt), for example after one failed delivery that will be retried:
     "started_at": "2026-12-29T03:00:05Z",
     "completed_at": "2026-12-29T03:00:06Z",
     "response_status": 503,
+    "response_headers": {"retry-after": "30", "server": "nginx"},
     "error": "Destination returned HTTP 503",
     "error_code": "http_5xx_server",
     "duration_ms": 812,
@@ -551,6 +553,8 @@ attempt), for example after one failed delivery that will be retried:
 Attempt `status` is one of `processing`, `delivered`, `retry_scheduled`,
 `failed` or `interrupted`; `response_status`, `error`, `duration_ms` and
 `next_retry_at` are `null` when they do not apply.
+
+`response_headers` keeps only `content-type`, `content-length`, `retry-after`, `x-request-id`, `date`, `server` and `cf-ray`, with up to 256 characters per value and 2048 bytes in total, and is `null` when none were received.
 
 #### Replay an event
 

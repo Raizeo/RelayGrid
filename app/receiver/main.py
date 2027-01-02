@@ -348,6 +348,7 @@ class AttemptResponse(BaseModel):
     started_at: datetime
     completed_at: datetime | None
     response_status: int | None
+    response_headers: dict[str, str] | None
     error: str | None
     error_code: DeliveryErrorCode | None
     duration_ms: int | None
@@ -460,7 +461,8 @@ def readiness_check(db: Session = Depends(get_db)):
             db.execute(
                 text(
                     "SELECT id, event_id, attempt_number, status, started_at, completed_at, "
-                    "response_status, error, duration_ms, next_retry_at FROM delivery_attempts LIMIT 1"
+                    "response_status, response_headers, error, duration_ms, next_retry_at "
+                    "FROM delivery_attempts LIMIT 1"
                 )
             )
     except SQLAlchemyError:
@@ -807,6 +809,7 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
             started_at=attempt.started_at,
             completed_at=attempt.completed_at,
             response_status=attempt.response_status,
+            response_headers=attempt.response_headers,
             error=attempt.error,
             error_code=attempt.error_code,
             duration_ms=attempt.duration_ms,

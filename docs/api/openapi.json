@@ -285,6 +285,20 @@
             ],
             "title": "Next Retry At"
           },
+          "response_headers": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Headers"
+          },
           "response_status": {
             "anyOf": [
               {
@@ -313,6 +327,7 @@
           "started_at",
           "completed_at",
           "response_status",
+          "response_headers",
           "error",
           "error_code",
           "duration_ms",
@@ -521,6 +536,20 @@
             ],
             "title": "Request Id"
           },
+          "response_headers": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Headers"
+          },
           "response_status": {
             "anyOf": [
               {
@@ -553,6 +582,7 @@
           "started_at",
           "completed_at",
           "response_status",
+          "response_headers",
           "error",
           "error_code",
           "duration_ms",
@@ -1284,6 +1314,24 @@
     "/metrics": {
       "get": {
         "operationId": "metrics_endpoint_metrics_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -1292,6 +1340,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation Error"
           },
           "500": {
             "content": {
