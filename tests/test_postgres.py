@@ -448,6 +448,7 @@ def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(p
 
 
 def test_retention_cleanup_deletes_no_more_than_configured_batch(postgres, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_ENABLED", True)
     monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
     now = datetime.now(timezone.utc)
     old = now - timedelta(days=31)
@@ -459,6 +460,7 @@ def test_retention_cleanup_deletes_no_more_than_configured_batch(postgres, monke
 
 
 def test_concurrent_retention_workers_delete_each_terminal_event_once(postgres, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_ENABLED", True)
     monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
     now = datetime.now(timezone.utc)
     old = now - timedelta(days=31)

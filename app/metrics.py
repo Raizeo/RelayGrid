@@ -90,6 +90,26 @@ EXPIRED_LEASES_COUNT = Gauge(
     "Current processing events whose worker lease has expired.",
 )
 
+EVENT_RETENTION_DELETED_TOTAL = Counter(
+    "relaygrid_event_retention_deleted_total",
+    "Total number of terminal events deleted by retention cleanup, by event status.",
+    labelnames=("status",),
+)
+
+EVENT_RETENTION_CLEANUP_FAILURES_TOTAL = Counter(
+    "relaygrid_event_retention_cleanup_failures_total",
+    "Total number of failed retention cleanup runs in the worker.",
+)
+
+EVENT_RETENTION_DURATION_SECONDS = Histogram(
+    "relaygrid_event_retention_duration_seconds",
+    "Retention cleanup run duration in seconds.",
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+
+for _status in ("delivered", "failed"):
+    EVENT_RETENTION_DELETED_TOTAL.labels(status=_status)
+
 QUEUE_STATUSES = ("pending", "retry_scheduled", "processing", "failed")
 for _status in QUEUE_STATUSES:
     QUEUE_EVENTS.labels(status=_status)

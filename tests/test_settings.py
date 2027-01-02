@@ -43,7 +43,10 @@ def test_defaults_with_database_url():
     assert settings.worker.health_port == 9001
     assert settings.worker.health_max_stall_seconds == 35.0
     assert settings.worker.queue_metrics_refresh_seconds == 15.0
+    assert settings.worker.event_retention_enabled is False
     assert settings.worker.event_retention_days == 30
+    assert settings.worker.event_retention_delivered_days is None
+    assert settings.worker.event_retention_failed_days is None
     assert settings.worker.event_retention_batch_size == 100
     assert settings.worker.event_retention_interval_seconds == 60.0
 
@@ -113,7 +116,10 @@ def test_env_example_preserves_valid_defaults():
     assert settings.worker.health_port == 9001
     assert settings.worker.health_max_stall_seconds == 35.0
     assert settings.worker.queue_metrics_refresh_seconds == 15.0
+    assert settings.worker.event_retention_enabled is False
     assert settings.worker.event_retention_days == 30
+    assert settings.worker.event_retention_delivered_days is None
+    assert settings.worker.event_retention_failed_days is None
     assert settings.worker.event_retention_batch_size == 100
     assert settings.worker.event_retention_interval_seconds == 60.0
     assert settings.worker.delivery_ca_bundle_path is None
@@ -157,7 +163,10 @@ def test_valid_overrides_and_component_database_config():
             "WORKER_HEALTH_PORT": "9100",
             "WORKER_HEALTH_MAX_STALL_SECONDS": "16",
             "QUEUE_METRICS_REFRESH_SECONDS": "30",
+            "EVENT_RETENTION_ENABLED": "true",
             "EVENT_RETENTION_DAYS": "14",
+            "EVENT_RETENTION_DELIVERED_DAYS": "7",
+            "EVENT_RETENTION_FAILED_DAYS": "21",
             "EVENT_RETENTION_BATCH_SIZE": "250",
             "EVENT_RETENTION_INTERVAL_SECONDS": "120",
             "LOG_LEVEL": "debug",
@@ -192,7 +201,10 @@ def test_valid_overrides_and_component_database_config():
     assert settings.worker.health_port == 9100
     assert settings.worker.health_max_stall_seconds == 16.0
     assert settings.worker.queue_metrics_refresh_seconds == 30.0
+    assert settings.worker.event_retention_enabled is True
     assert settings.worker.event_retention_days == 14
+    assert settings.worker.event_retention_delivered_days == 7
+    assert settings.worker.event_retention_failed_days == 21
     assert settings.worker.event_retention_batch_size == 250
     assert settings.worker.event_retention_interval_seconds == 120.0
     assert settings.log_level == "DEBUG"
@@ -243,6 +255,9 @@ def test_missing_database_configuration_fails_with_setting_names_and_no_secrets(
         ("WORKER_HEALTH_MAX_STALL_SECONDS", "later"),
         ("QUEUE_METRICS_REFRESH_SECONDS", "often"),
         ("EVENT_RETENTION_DAYS", "forever"),
+        ("EVENT_RETENTION_DELIVERED_DAYS", "forever"),
+        ("EVENT_RETENTION_FAILED_DAYS", "forever"),
+        ("EVENT_RETENTION_ENABLED", "maybe"),
         ("EVENT_RETENTION_BATCH_SIZE", "many"),
         ("EVENT_RETENTION_INTERVAL_SECONDS", "soon"),
     ],
@@ -295,6 +310,17 @@ def test_invalid_numeric_types_fail_with_setting_name(key, value):
         ({"QUEUE_METRICS_REFRESH_SECONDS": "0"}, "QUEUE_METRICS_REFRESH_SECONDS"),
         ({"EVENT_RETENTION_DAYS": "-1"}, "EVENT_RETENTION_DAYS"),
         ({"EVENT_RETENTION_DAYS": "36501"}, "EVENT_RETENTION_DAYS"),
+        ({"EVENT_RETENTION_DELIVERED_DAYS": "-1"}, "EVENT_RETENTION_DELIVERED_DAYS"),
+        ({"EVENT_RETENTION_FAILED_DAYS": "36501"}, "EVENT_RETENTION_FAILED_DAYS"),
+        (
+            {
+                "EVENT_RETENTION_ENABLED": "true",
+                "EVENT_RETENTION_DAYS": "0",
+                "EVENT_RETENTION_DELIVERED_DAYS": "0",
+                "EVENT_RETENTION_FAILED_DAYS": "0",
+            },
+            "EVENT_RETENTION_ENABLED",
+        ),
         ({"EVENT_RETENTION_BATCH_SIZE": "0"}, "EVENT_RETENTION_BATCH_SIZE"),
         ({"EVENT_RETENTION_BATCH_SIZE": "10001"}, "EVENT_RETENTION_BATCH_SIZE"),
         ({"EVENT_RETENTION_INTERVAL_SECONDS": "0.5"}, "EVENT_RETENTION_INTERVAL_SECONDS"),

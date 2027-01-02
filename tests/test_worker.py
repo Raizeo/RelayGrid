@@ -260,6 +260,7 @@ def test_retryable_failure_at_attempt_limit_dead_letters_event(database, monkeyp
 
 
 def test_terminal_event_retention_uses_status_specific_age_and_preserves_live_work(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_ENABLED", True)
     monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
     now = datetime(2026, 12, 30, tzinfo=timezone.utc)
     cutoff = now - timedelta(days=30)
@@ -301,6 +302,7 @@ def test_terminal_event_retention_uses_status_specific_age_and_preserves_live_wo
 
 
 def test_terminal_event_retention_is_bounded_and_releases_deleted_idempotency_key(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_ENABLED", True)
     monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
     now = datetime(2026, 12, 30, tzinfo=timezone.utc)
     old = now - timedelta(days=31)
@@ -340,8 +342,77 @@ def test_terminal_event_retention_is_bounded_and_releases_deleted_idempotency_ke
 
 
 def test_terminal_event_retention_can_be_disabled(monkeypatch):
-    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 0)
+    # Disabled by default: an age on its own does not enable cleanup.
+    monkeypatch.setattr(worker, "EVENT_RETENTION_ENABLED", False)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
     assert worker.cleanup_terminal_events() == 0
+
+    # Enabled but with no positive age for either outcome: still a no-op.
+    monkeypatch.setattr(worker, "EVENT_RETENTION_ENABLED", True)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 0)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DELIVERED_DAYS", None)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_FAILED_DAYS", None)
+    assert worker.cleanup_terminal_events() == 0
+
+
+def test_terminal_event_retention_uses_separate_delivered_and_failed_ages(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_ENABLED", True)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DELIVERED_DAYS", 10)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_FAILED_DAYS", 30)
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+
+    delivered_expired = make_event(
+        database, status="delivered", delivered_at=now - timedelta(days=11)
+    )
+    delivered_kept = make_event(
+        database, status="delivered", delivered_at=now - timedelta(days=9)
+    )
+    failed_kept = make_event(database, status="failed", created_at=now)
+    failed_expired = make_event(database, status="failed", created_at=now)
+    with database() as db:
+        for event_id, age_days in ((failed_kept, 11), (failed_expired, 31)):
+            completed_at = now - timedelta(days=age_days)
+            db.add(
+                DeliveryAttempt(
+                    event_id=event_id,
+                    attempt_number=1,
+                    status="failed",
+                    started_at=completed_at - timedelta(seconds=1),
+                    completed_at=completed_at,
+                )
+            )
+        db.commit()
+
+    assert worker.cleanup_terminal_events(now=now, batch_size=20) == 2
+    with database() as db:
+        remaining = set(db.scalars(select(Event.id)))
+        assert remaining == {delivered_kept, failed_kept}
+        assert delivered_expired not in remaining
+        assert failed_expired not in remaining
+
+
+def test_terminal_event_retention_never_deletes_replay_lineage(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_ENABLED", True)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DELIVERED_DAYS", None)
+    monkeypatch.setattr(worker, "EVENT_RETENTION_FAILED_DAYS", None)
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    old = now - timedelta(days=45)
+
+    source = make_event(database, status="delivered", delivered_at=old)
+    replay = make_event(
+        database, status="delivered", delivered_at=old, replay_source_id=source
+    )
+    referenced_source = make_event(database, status="delivered", delivered_at=old)
+    pending_replay = make_event(
+        database, status="pending", created_at=old, replay_source_id=referenced_source
+    )
+    make_event(database, status="delivered", delivered_at=old)
+
+    assert worker.cleanup_terminal_events(now=now, batch_size=20) == 1
+    with database() as db:
+        remaining = set(db.scalars(select(Event.id)))
+        assert remaining == {source, replay, referenced_source, pending_replay}
 
 
 def test_expired_worker_lease_is_reclaimed_with_attempt_history(database, monkeypatch):

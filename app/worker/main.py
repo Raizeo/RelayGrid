@@ -18,8 +18,9 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import case, delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, exists, func, not_, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import aliased
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
@@ -35,6 +36,9 @@ from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
+    EVENT_RETENTION_CLEANUP_FAILURES_TOTAL,
+    EVENT_RETENTION_DELETED_TOTAL,
+    EVENT_RETENTION_DURATION_SECONDS,
     EVENTS_EXHAUSTED_TOTAL,
     EXPIRED_LEASES_COUNT,
     QUEUE_EVENTS,
@@ -75,7 +79,10 @@ WORKER_HEALTH_MAX_STALL_SECONDS = _worker_settings.health_max_stall_seconds
 WORKER_SHUTDOWN_GRACE_SECONDS = _worker_settings.shutdown_grace_seconds
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
+EVENT_RETENTION_ENABLED = _worker_settings.event_retention_enabled
 EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
+EVENT_RETENTION_DELIVERED_DAYS = _worker_settings.event_retention_delivered_days
+EVENT_RETENTION_FAILED_DAYS = _worker_settings.event_retention_failed_days
 EVENT_RETENTION_BATCH_SIZE = _worker_settings.event_retention_batch_size
 EVENT_RETENTION_INTERVAL_SECONDS = _worker_settings.event_retention_interval_seconds
 
@@ -106,6 +113,8 @@ class JsonFormatter(logging.Formatter):
             "health_port",
             "completed",
             "pending",
+            "deleted",
+            "duration_seconds",
         ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
@@ -328,48 +337,115 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     return claimed
 
 
-def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None = None) -> int:
-    """Delete one bounded batch of terminal events past the configured retention age.
+def _retention_ages() -> tuple[int, int]:
+    """Return the effective (delivered, failed) retention ages in days.
 
-    Delivered events age from ``delivered_at``; failed events age from the most
-    recent completed delivery attempt. Legacy terminal rows without those
-    timestamps fall back to ``created_at``. Event row locks with SKIP LOCKED
-    let multiple PostgreSQL workers clean independent batches concurrently.
+    The status-specific settings fall back to the legacy combined
+    ``EVENT_RETENTION_DAYS`` when they are not configured.
     """
-    if EVENT_RETENTION_DAYS <= 0:
+    delivered_days = (
+        EVENT_RETENTION_DELIVERED_DAYS
+        if EVENT_RETENTION_DELIVERED_DAYS is not None
+        else EVENT_RETENTION_DAYS
+    )
+    failed_days = (
+        EVENT_RETENTION_FAILED_DAYS
+        if EVENT_RETENTION_FAILED_DAYS is not None
+        else EVENT_RETENTION_DAYS
+    )
+    return delivered_days, failed_days
+
+
+def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None = None) -> int:
+    """Delete one bounded batch of terminal events past the configured retention ages.
+
+    Retention is disabled unless ``EVENT_RETENTION_ENABLED`` is set. Delivered
+    and failed events age from separate cutoffs: delivered events age from
+    ``delivered_at``; failed events age from the most recent completed
+    delivery attempt. Legacy terminal rows without those timestamps fall back
+    to ``created_at``. Pending, retry-scheduled, and processing events (and
+    therefore any unexpired lease) are never eligible. Events that are part
+    of replay lineage — replays themselves and events referenced as a replay
+    source — are also never eligible. Event row locks with SKIP LOCKED let
+    multiple PostgreSQL workers clean independent batches concurrently.
+    Deleting an event deletes its delivery attempts in the same transaction;
+    its idempotency key becomes reusable only once the event is deleted.
+    """
+    if not EVENT_RETENTION_ENABLED:
+        return 0
+    delivered_days, failed_days = _retention_ages()
+    if delivered_days <= 0 and failed_days <= 0:
         return 0
     limit = EVENT_RETENTION_BATCH_SIZE if batch_size is None else batch_size
     if limit < 1:
         raise ValueError("batch_size must be at least 1")
 
     deleted = 0
-    with SessionLocal() as db, db.begin():
-        effective_now = aware_utc(now) if now is not None else _db_now(db)
-        cutoff = effective_now - timedelta(days=EVENT_RETENTION_DAYS)
-        last_completed_at = (
-            select(func.max(DeliveryAttempt.completed_at))
-            .where(DeliveryAttempt.event_id == Event.id)
-            .correlate(Event)
-            .scalar_subquery()
-        )
-        terminal_at = case(
-            (Event.status == "delivered", func.coalesce(Event.delivered_at, Event.created_at)),
-            else_=func.coalesce(last_completed_at, Event.created_at),
-        )
-        candidates = db.scalars(
-            select(Event)
-            .where(Event.status.in_(("delivered", "failed")), terminal_at <= cutoff)
-            .order_by(terminal_at, Event.id)
-            .limit(limit)
-            .with_for_update(skip_locked=True)
-        ).all()
-        event_ids = [event.id for event in candidates]
-        if event_ids:
-            # Explicitly remove attempts as well as relying on PostgreSQL's
-            # ON DELETE CASCADE, keeping behavior consistent with SQLite tests.
-            db.execute(delete(DeliveryAttempt).where(DeliveryAttempt.event_id.in_(event_ids)))
-            result = db.execute(delete(Event).where(Event.id.in_(event_ids)))
-            deleted = result.rowcount or 0
+    deleted_by_status: dict[str, int] = {}
+    started_at = time.monotonic()
+    try:
+        with SessionLocal() as db, db.begin():
+            effective_now = aware_utc(now) if now is not None else _db_now(db)
+            last_completed_at = (
+                select(func.max(DeliveryAttempt.completed_at))
+                .where(DeliveryAttempt.event_id == Event.id)
+                .correlate(Event)
+                .scalar_subquery()
+            )
+            terminal_at = case(
+                (Event.status == "delivered", func.coalesce(Event.delivered_at, Event.created_at)),
+                else_=func.coalesce(last_completed_at, Event.created_at),
+            )
+            age_conditions = []
+            if delivered_days > 0:
+                age_conditions.append(
+                    and_(
+                        Event.status == "delivered",
+                        terminal_at <= effective_now - timedelta(days=delivered_days),
+                    )
+                )
+            if failed_days > 0:
+                age_conditions.append(
+                    and_(
+                        Event.status == "failed",
+                        terminal_at <= effective_now - timedelta(days=failed_days),
+                    )
+                )
+            replay_reference = aliased(Event)
+            referenced_by_replay = exists(
+                select(replay_reference.id).where(
+                    replay_reference.replay_source_id == Event.id
+                )
+            )
+            candidates = db.scalars(
+                select(Event)
+                .where(
+                    or_(*age_conditions),
+                    Event.replay_source_id.is_(None),
+                    not_(referenced_by_replay),
+                )
+                .order_by(terminal_at, Event.id)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            ).all()
+            event_ids = [event.id for event in candidates]
+            if event_ids:
+                # Explicitly remove attempts as well as relying on PostgreSQL's
+                # ON DELETE CASCADE, keeping behavior consistent with SQLite tests.
+                db.execute(delete(DeliveryAttempt).where(DeliveryAttempt.event_id.in_(event_ids)))
+                result = db.execute(delete(Event).where(Event.id.in_(event_ids)))
+                deleted = result.rowcount or 0
+                if deleted == len(event_ids):
+                    for event in candidates:
+                        deleted_by_status[event.status] = (
+                            deleted_by_status.get(event.status, 0) + 1
+                        )
+    finally:
+        if metrics_enabled():
+            EVENT_RETENTION_DURATION_SECONDS.observe(time.monotonic() - started_at)
+    if deleted_by_status and metrics_enabled():
+        for status, count in deleted_by_status.items():
+            EVENT_RETENTION_DELETED_TOTAL.labels(status=status).inc(count)
     return deleted
 
 
@@ -723,15 +799,28 @@ def run_worker() -> None:
                 mark_worker_heartbeat()
 
                 monotonic_now = time.monotonic()
-                if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
+                retention_delivered_days, retention_failed_days = _retention_ages()
+                if (
+                    EVENT_RETENTION_ENABLED
+                    and (retention_delivered_days > 0 or retention_failed_days > 0)
+                    and monotonic_now >= next_retention_cleanup
+                ):
+                    cleanup_started = time.monotonic()
                     try:
                         cleaned = cleanup_terminal_events()
                         if cleaned:
                             logger.info(
                                 "terminal_event_retention_cleanup",
-                                extra={"deleted": cleaned},
+                                extra={
+                                    "deleted": cleaned,
+                                    "duration_seconds": round(
+                                        time.monotonic() - cleanup_started, 3
+                                    ),
+                                },
                             )
                     except Exception as exc:
+                        if metrics_enabled():
+                            EVENT_RETENTION_CLEANUP_FAILURES_TOTAL.inc()
                         logger.warning(
                             "terminal_event_retention_cleanup_failed",
                             extra={"error": type(exc).__name__},
