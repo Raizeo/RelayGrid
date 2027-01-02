@@ -7,7 +7,6 @@ import json
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Literal
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -23,21 +22,9 @@ from app.db.models import DeliveryAttempt, Event
 from app.metrics import metrics_enabled
 from app.receiver.errors import ErrorEnvelope
 from app.settings import get_settings
+from app.url_utils import sanitize_target_origin
 
 RangeKey = Literal["24h", "7d", "30d"]
-
-
-def sanitize_target_origin(url: str) -> str:
-    """Return scheme://host[:port] with userinfo, path, query, and fragment stripped."""
-    try:
-        parsed = urlsplit(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            return "unconfigured"
-        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-        port = f":{parsed.port}" if parsed.port else ""
-        return f"{parsed.scheme}://{host}{port}"
-    except ValueError:
-        return "unconfigured"
 
 
 class ConsoleAttemptItem(BaseModel):

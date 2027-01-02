@@ -58,6 +58,7 @@ def test_worker_shutdown_drains_inflight_delivery_and_closes_metrics(monkeypatch
         completed.set()
 
     monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    monkeypatch.setattr(worker, "validate_worker_preflight", lambda: None)
     monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
     monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
     monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
@@ -113,6 +114,7 @@ def test_worker_shutdown_timeout_logs_counts_and_closes_metrics(monkeypatch, cap
         completed.set()
 
     monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    monkeypatch.setattr(worker, "validate_worker_preflight", lambda: None)
     monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
     monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
     monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
@@ -844,6 +846,7 @@ def test_worker_build_delivery_client_fails_closed_on_invalid_tls(
     monkeypatch.setattr(worker, "DELIVERY_CLIENT_CERT_PATH", None)
     monkeypatch.setattr(worker, "DELIVERY_CLIENT_KEY_PATH", None)
     monkeypatch.setattr(worker, "DELIVERY_CLIENT_KEY_PASSWORD", "never-leak-pass")
+    monkeypatch.setattr(worker, "validate_worker_preflight", lambda: None)
     monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
     monkeypatch.setattr(worker, "start_worker_health_server", lambda: None)
 
@@ -902,6 +905,7 @@ def test_worker_started_log_emits_tls_booleans_without_secrets(
         def __exit__(self, *_args):
             return False
 
+    monkeypatch.setattr(worker, "validate_worker_preflight", lambda: None)
     monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
     monkeypatch.setattr(worker, "start_worker_health_server", lambda: None)
     monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
@@ -958,3 +962,118 @@ def test_worker_records_tls_error_code_without_leaking_secrets(
         assert secret_pass not in (attempt.error or "")
 
     assert secret_pass not in caplog.text
+
+
+def _forbid_dns(_host, _port):
+    raise AssertionError("preflight must not invoke DNS resolution")
+
+
+@pytest.mark.parametrize(
+    ("url", "allow_http", "allowed_hosts"),
+    [
+        ("http://example.com/hook", False, ()),
+        ("http://169.254.169.254/latest/meta-data/", True, ()),
+        ("https://10.0.0.10/hook", False, ()),
+        ("https://127.0.0.1:8001/hook", False, ()),
+    ],
+)
+def test_preflight_blocks_disallowed_delivery_urls_before_claiming(
+    sqlite, monkeypatch, url, allow_http, allowed_hosts
+):
+    event_id = make_event(sqlite, status="pending", attempts=0)
+    monkeypatch.setattr(worker, "DELIVERY_URL", url)
+    monkeypatch.setattr(worker, "ALLOW_INSECURE_HTTP_DESTINATIONS", allow_http)
+    monkeypatch.setattr(worker, "DELIVERY_ALLOWED_HOSTS", allowed_hosts)
+    monkeypatch.setattr(
+        worker,
+        "build_network_policy",
+        lambda: worker.NetworkPolicy(
+            allow_insecure_http=allow_http,
+            allowed_hosts=allowed_hosts,
+            resolver=_forbid_dns,
+        ),
+    )
+
+    with pytest.raises(worker.SSRFBlockedError):
+        worker.run_worker()
+
+    with sqlite() as db:
+        event = db.get(Event, event_id)
+        assert event.status == "pending"
+        assert event.attempts == 0
+
+
+@pytest.mark.parametrize(
+    ("url", "allow_http", "allowed_hosts"),
+    [
+        ("https://webhook.example.com/events", False, ()),
+        ("http://127.0.0.1:8001/webhooks/test", True, ("127.0.0.1:8001",)),
+    ],
+)
+def test_preflight_accepts_valid_and_allowlisted_urls_without_dns(
+    sqlite, url, allow_http, allowed_hosts
+):
+    policy = worker.NetworkPolicy(
+        allow_insecure_http=allow_http,
+        allowed_hosts=allowed_hosts,
+        resolver=_forbid_dns,
+    )
+    worker.validate_worker_preflight(policy=policy, delivery_url=url, check_schema=True)
+
+
+def test_preflight_fails_fast_when_schema_is_missing(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    empty_engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    empty_factory = sessionmaker(bind=empty_engine)
+    monkeypatch.setattr(worker, "SessionLocal", empty_factory)
+    policy = worker.NetworkPolicy(resolver=_forbid_dns)
+
+    try:
+        with pytest.raises(RuntimeError, match="python -m app.db.migrate"):
+            worker.validate_worker_preflight(
+                policy=policy,
+                delivery_url="https://webhook.example.com/hook",
+                check_schema=True,
+            )
+    finally:
+        empty_engine.dispose()
+
+
+def test_worker_started_logs_sanitized_origin_only(monkeypatch, caplog):
+    secret_url = "https://user:pass@hook.example/secret?tok=123#frag"
+    monkeypatch.setattr(worker, "DELIVERY_URL", secret_url)
+    monkeypatch.setattr(worker, "validate_worker_preflight", lambda: None)
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(worker, "start_worker_health_server", lambda: None)
+    monkeypatch.setattr(worker, "claim_events", lambda **_kw: [])
+
+    class DummyClient:
+        def __enter__(self):
+            worker.stopping.set()
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(worker, "build_delivery_client", DummyClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _c: None)
+    worker.stopping.clear()
+
+    try:
+        with caplog.at_level(logging.INFO, logger="relaygrid.worker"):
+            worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    started = [r for r in caplog.records if r.getMessage() == "worker_started"]
+    assert len(started) == 1
+    assert started[0].delivery_target_origin == "https://hook.example"
+    assert not hasattr(started[0], "delivery_url")
+    assert "user:pass" not in caplog.text
+    assert "tok=123" not in caplog.text
+    assert "/secret" not in caplog.text
