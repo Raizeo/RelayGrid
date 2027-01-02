@@ -185,6 +185,43 @@ def test_migration_can_run_again(postgres, migrate):
         assert versions == migration_versions()
 
 
+def test_schema_compatibility_audit_migration_is_schema_idempotent(postgres, migrate):
+    engine = postgres.kw["bind"]
+
+    def schema_state(connection):
+        columns_state = connection.execute(
+            text(
+                "SELECT table_name, column_name, data_type, character_maximum_length, "
+                "column_default, is_nullable "
+                "FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                "AND table_name IN ('event_schema_versions', 'audit_logs') "
+                "ORDER BY table_name, ordinal_position"
+            )
+        ).all()
+        constraints_state = connection.execute(
+            text(
+                "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid), convalidated "
+                "FROM pg_constraint "
+                "WHERE conrelid IN ('event_schema_versions'::regclass, 'audit_logs'::regclass) "
+                "ORDER BY conrelid::regclass::text, conname"
+            )
+        ).all()
+        return columns_state, constraints_state
+
+    with engine.connect() as connection:
+        before = schema_state(connection)
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM schema_migrations WHERE version = '0008_schema_compatibility_audit.sql'")
+        )
+
+    assert migrate() == ["0008_schema_compatibility_audit.sql"]
+    with engine.connect() as connection:
+        assert schema_state(connection) == before
+
+
 def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
     first = tmp_path / "0001_durable_delivery.sql"
     second = tmp_path / "0002_trace_context.sql"
@@ -254,7 +291,7 @@ def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres
             {"id": uuid4()},
         )
 
-    assert migrate() == []
+    assert migrate() == ["0008_schema_compatibility_audit.sql"]
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
         assert versions == migration_versions()
@@ -835,7 +872,10 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == [
+        "0007_event_schema_registry.sql",
+        "0008_schema_compatibility_audit.sql",
+    ]
 
     with engine.connect() as connection:
         row = connection.execute(
