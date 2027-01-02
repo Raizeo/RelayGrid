@@ -3,11 +3,12 @@
 import { useEffect, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
 import { RelayGridApiError, isAbortError, listAttempts, replayEvent } from "@/lib/api";
-import { formatDuration, formatRelative, formatUtc } from "@/lib/format";
+import { formatRelative, formatUtc } from "@/lib/format";
 import type { ApiAttempt, ApiEvent } from "@/lib/types";
 import { useApp } from "@/components/providers/app-provider";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { CopyButton, ErrorBanner, StatusBadge } from "@/components/ui/primitives";
+import { AttemptTimeline } from "@/components/events/attempt-timeline";
 
 export function EventDrawer({
   event,
@@ -185,39 +186,7 @@ export function EventDrawer({
                   details={attemptError.details}
                 />
               )}
-              {!loadingAttempts && !attemptError && attempts.length === 0 && (
-                <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)" }}>
-                  No delivery attempts recorded yet. Waiting for a worker to claim this event.
-                </p>
-              )}
-              {!loadingAttempts && attempts.length > 0 && (
-                <div className="timeline">
-                  {attempts.map((attempt) => {
-                    const tone = attempt.status.replaceAll("_", "-");
-                    return (
-                      <div className="timeline-item" key={attempt.id}>
-                        <div className={`timeline-node ${tone}`}>{attempt.attempt_number}</div>
-                        <div className="timeline-card">
-                          <div className="timeline-card-top">
-                            <StatusBadge status={attempt.status} />
-                            <span className="mono timeline-meta">
-                              {attempt.response_status ? `HTTP ${attempt.response_status}` : "No HTTP response"} ·{" "}
-                              {formatDuration(attempt.duration_ms)}
-                            </span>
-                          </div>
-                          <div className="timeline-meta tabular">{formatUtc(attempt.started_at)}</div>
-                          {attempt.error && <p className="timeline-error">{attempt.error}</p>}
-                          {attempt.next_retry_at && (
-                            <div className="timeline-meta" style={{ marginTop: 4 }}>
-                              Next retry scheduled: {formatUtc(attempt.next_retry_at)}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+              {!loadingAttempts && !attemptError && <AttemptTimeline attempts={attempts} />}
             </div>
 
             <div>

@@ -228,7 +228,7 @@ export function CopyButton({
       aria-label={ariaLabel ?? label}
     >
       {copied ? <Check size={13} /> : <Copy size={13} />}
-      <span>{copied ? "Copied" : label}</span>
+      <span aria-live="polite" aria-atomic="true">{copied ? "Copied" : label}</span>
     </button>
   );
 }
