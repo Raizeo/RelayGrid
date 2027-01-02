@@ -11,3 +11,16 @@ __pycache__
 frontend
 tests
 docs
+.github
+contributor-backlog
+tools
+infrastructure
+scripts
+sdk
+compose.yaml
+render.yaml
+**/*.md
+**/*.db
+**/*.sqlite*
+**/__pycache__
+**/*.py[cod]
