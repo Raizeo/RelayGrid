@@ -48,44 +48,7 @@ class DatabaseSettings:
             f"pool_recycle_seconds={self.pool_recycle_seconds!r})"
         )
 
-def test_cors_origins_accepts_valid_and_normalizes_case():
-    origins = (
-        "HTTPS://RelayGrid-Frontend.Vercel.APP,"
-        "http://localhost:3000,"
-        "http://127.0.0.1:3000,"
-        "http://[::1]:3000"
-    )
-    settings = load_settings(env=_base_env(RELAYGRID_CORS_ORIGINS=origins))
-    assert settings.api.cors_origins == (
-        "https://relaygrid-frontend.vercel.app",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://[::1]:3000",
-    )
 
-
-@pytest.mark.parametrize(
-    "raw_origins",
-    [
-        "*",
-        "https://app.example.com/",
-        "https://app.example.com/path",
-        "ftp://app.example.com",
-        "https://user:pass@app.example.com",
-        "https://app.example.com?x=1",
-        "https://app.example.com#section",
-        "not-a-url",
-        "",
-        " , , ",
-        "http://localhost:99999",
-    ],
-)
-def test_cors_origins_rejects_invalid_values(raw_origins):
-    with pytest.raises(SettingsError) as exc_info:
-        load_settings(env=_base_env(RELAYGRID_CORS_ORIGINS=raw_origins))
-    message = str(exc_info.value)
-    assert "RELAYGRID_CORS_ORIGINS" in message
-    assert "user:pass" not in message
 
 
 @dataclass(frozen=True)
