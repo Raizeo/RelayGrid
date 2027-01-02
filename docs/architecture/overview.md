@@ -84,3 +84,10 @@ RelayGrid provides **at-least-once** HTTP delivery:
 - Authentication currently uses a single shared `RELAYGRID_API_KEY`; tenant isolation and scoped credentials are tracked in #14.
 - Replay operations are recorded in the append-only audit log; destination and credential audit actions can be added when those APIs land.
 - Rate limiting (#10) and event retention (#28) are planned next steps.
+
+## Audit Log Integrity & Threat Model
+
+RelayGrid separates **internal tamper evidence** from **externally anchored non-repudiation**:
+
+1. **Internal SHA-256 Hash Chain (#205):** Each `audit_logs` row links `seq`, `prev_hash`, and `entry_hash` under PostgreSQL append-only triggers (`BEFORE UPDATE/DELETE/TRUNCATE`). This detects partial edits, row deletions, and sequence gaps, **but** an attacker with privileged database credentials could disable triggers, rewrite historical rows, and recompute the entire SHA-256 chain from genesis.
+2. **External Ed25519 Checkpoints (`app/audit_checkpoints.py`, `app/db/audit_checkpoint.py`):** Periodically signs the chain head `(seq_start, seq_end, row_count, head_hash, prev_checkpoint_hash, created_at)` using an out-of-band Ed25519 private key (`AUDIT_CHECKPOINT_SIGNING_KEY_PATH`, never stored in PostgreSQL) and writes a canonical JSON manifest atomically (`0600`). When manifests are archived in external WORM/append-only storage (e.g., S3 Object Lock, signed Git tags, or offline media), `verify --check-db` detects **even a complete database rewrite + re-hash** because the recomputed `entry_hash` at `seq_end` will not match the externally signed `head_hash`.

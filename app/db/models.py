@@ -2,6 +2,8 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
+    CHAR,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -145,3 +147,41 @@ class AuditLog(Base):
     audit_metadata = mapped_column(
         "metadata", JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict
     )
+
+
+class AuditCheckpoint(Base):
+    """Append-only metadata for externally signed Ed25519 audit-log checkpoints."""
+
+    __tablename__ = "audit_checkpoints"
+    __table_args__ = (
+        UniqueConstraint("seq_start", "seq_end", name="uq_audit_checkpoints_seq_range"),
+        CheckConstraint("seq_start > 0", name="ck_audit_checkpoints_seq_start"),
+        CheckConstraint("seq_end >= seq_start", name="ck_audit_checkpoints_seq_end"),
+        CheckConstraint(
+            "row_count = seq_end - seq_start + 1",
+            name="ck_audit_checkpoints_row_count",
+        ),
+        CheckConstraint("length(head_hash) = 64", name="ck_audit_checkpoints_head_hash"),
+        CheckConstraint(
+            "prev_checkpoint_hash IS NULL OR length(prev_checkpoint_hash) = 64",
+            name="ck_audit_checkpoints_prev_hash",
+        ),
+        CheckConstraint(
+            "length(manifest_hash) = 64", name="ck_audit_checkpoints_manifest_hash"
+        ),
+        CheckConstraint("length(key_id) = 64", name="ck_audit_checkpoints_key_id"),
+        CheckConstraint("length(signature) > 0", name="ck_audit_checkpoints_signature"),
+        Index("ix_audit_checkpoints_seq_end", text("seq_end DESC")),
+    )
+
+    checkpoint_id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    seq_start = mapped_column(BigInteger, nullable=False)
+    seq_end = mapped_column(BigInteger, nullable=False)
+    row_count = mapped_column(BigInteger, nullable=False)
+    head_hash = mapped_column(CHAR(64), nullable=False)
+    prev_checkpoint_hash = mapped_column(CHAR(64), nullable=True)
+    manifest_hash = mapped_column(CHAR(64), nullable=False, unique=True)
+    key_id = mapped_column(CHAR(64), nullable=False)
+    signature = mapped_column(Text, nullable=False)
+    created_at = mapped_column(DateTime(timezone=True), nullable=False)
+    recorded_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
