@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -65,6 +66,10 @@ class Event(Base):
     payload_sha256 = mapped_column(String(64), nullable=True)
     schema_id = mapped_column(String(255), nullable=True)
     schema_version = mapped_column(Integer, nullable=True)
+    # The producer named no schema and a binding supplied it.
+    schema_from_binding = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
 
 
 class EventSchemaVersion(Base):
@@ -94,6 +99,51 @@ class EventSchemaActivation(Base):
     version = mapped_column(Integer, primary_key=True, autoincrement=False)
     sequence = mapped_column(Integer, nullable=False)
     activated_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class EventSchemaBinding(Base):
+    """The schema that events of one type are checked against."""
+
+    __tablename__ = "event_schema_bindings"
+    __table_args__ = (
+        CheckConstraint(
+            "enforcement_mode IN ('enforced', 'audit_only')",
+            name="ck_event_schema_bindings_mode",
+        ),
+    )
+
+    event_type = mapped_column(String(255), primary_key=True)
+    schema_id = mapped_column(String(255), nullable=False)
+    enforcement_mode = mapped_column(String(20), nullable=False)
+    created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class EventSchemaDeprecation(Base):
+    """Kept apart from the versions, which are immutable."""
+
+    __tablename__ = "event_schema_deprecations"
+    __table_args__ = (
+        CheckConstraint(
+            "replacement_version <> version", name="ck_event_schema_deprecations_replacement"
+        ),
+        ForeignKeyConstraint(
+            ["schema_id", "version"],
+            ["event_schema_versions.schema_id", "event_schema_versions.version"],
+        ),
+        ForeignKeyConstraint(
+            ["schema_id", "replacement_version"],
+            ["event_schema_versions.schema_id", "event_schema_versions.version"],
+        ),
+    )
+
+    schema_id = mapped_column(String(255), primary_key=True)
+    version = mapped_column(Integer, primary_key=True, autoincrement=False)
+    deprecated_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    sunset_at = mapped_column(DateTime(timezone=True), nullable=True)
+    replacement_version = mapped_column(Integer, nullable=True)
 
 
 class DeliveryAttempt(Base):

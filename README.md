@@ -286,13 +286,18 @@ All API error responses use a standardized envelope with `error.code`, `error.me
 ### Payload schemas
 
 A producer can ask for its payload to be checked against a registered schema.
-Events sent without `schema_id` are not validated.
+Events sent without `schema_id` are not validated, unless their `event_type` is
+[bound to a schema](#binding-event-types-to-a-schema).
 
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `POST` | `/v1/schemas` | Add the next version of a schema: `{"schema_id": "...", "document": {...}}` |
 | `GET` | `/v1/schemas?schema_id=...&limit=50&offset=0` | List versions with their status |
 | `POST` | `/v1/schemas/{schema_id}/versions/{version}/activate` | Make a version the active one |
+| `POST` | `/v1/schemas/{schema_id}/versions/{version}/deprecate` | Mark a version as deprecated |
+| `PUT` | `/v1/schemas/bindings/{event_type}` | Bind an event type: `{"schema_id": "...", "enforcement_mode": "enforced"}` |
+| `GET` | `/v1/schemas/bindings?limit=50&offset=0` | List bindings |
+| `DELETE` | `/v1/schemas/bindings/{event_type}` | Remove a binding |
 
 These endpoints use the same `X-API-Key` check as the other `/v1` endpoints, so
 the key that sends events can also manage schemas. A `schema_id` is 1-255
@@ -316,10 +321,49 @@ of these `type` values:
 | `schema_no_active_version` | No version was named and none is active |
 | `schema_version_not_found` | The named version does not exist |
 | `schema_version_inactive` | The named version was never activated |
+| `schema_binding_mismatch` | The event type is bound to another schema |
 | `schema.<keyword>` | The payload breaks this rule, at the path in `loc` |
 
 Errors give the path and the rule, not the submitted value. At most 20 payload
 errors are returned. A path can contain property names from the payload.
+
+#### Binding event types to a schema
+
+A binding checks every event of one exact `event_type`, whether or not the
+producer names a schema. Its `enforcement_mode` is one of:
+
+- `enforced`: an event without `schema_id` is checked against the active version
+  of the bound schema and stores that schema and version. An invalid payload or a
+  different `schema_id` returns `422`. A producer can still pin an older version
+  of the bound schema. The schema needs an active version before you can bind it.
+- `audit_only`: nothing is refused because of the binding. An event that
+  `enforced` would refuse returns `202` with an `X-RelayGrid-Schema-Warning`
+  header and is counted as `would_reject`. The header holds `payload_invalid`,
+  `schema_no_active_version` or `schema_binding_mismatch`, never payload data.
+  The event stores only a schema that the producer named, and that schema is
+  still checked.
+
+To roll out a schema, bind it as `audit_only`, wait until
+`relaygrid_schema_validation_total{outcome="would_reject"}` stops rising, then
+switch to `enforced`. A retry of an event that was accepted before the binding
+existed still returns the stored event.
+
+#### Deprecating a version
+
+`POST /v1/schemas/{schema_id}/versions/{version}/deprecate` takes an optional
+`sunset_at` (a future time with a time zone) and an optional
+`replacement_version`. Calling it again replaces both and keeps the original
+deprecation date. Events that use the version are still accepted, also after
+`sunset_at`, and the response to a new event carries:
+
+| Header | Example | Sent |
+|---|---|---|
+| `Deprecation` ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)) | `@1798761600` | Always |
+| `Sunset` ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)) | `Wed, 30 Jun 2027 00:00:00 GMT` | With `sunset_at` |
+| `Link` | `</v1/schemas/order/versions/2>; rel="successor-version"` | With `replacement_version` |
+
+`relaygrid_schema_deprecated_uses_total` counts these events. When it stops
+rising, no producer uses a deprecated version any more.
 
 #### Supported documents
 
@@ -351,6 +395,10 @@ Migration `0007_event_schema_registry.sql` adds the registry tables and two
 nullable columns on `events`. Existing events keep both empty. Run
 `python -m app.db.migrate` before starting the new version. Adding the
 constraints locks `events` while PostgreSQL checks the existing rows.
+
+Migration `0010_event_schema_bindings.sql` adds the binding and deprecation
+tables and `events.schema_from_binding`, which is false for existing events. It
+does not rewrite `events`.
 
 ### Event inspection and replay
 
@@ -926,6 +974,8 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | Metric | Type | Unit | Labels | Description |
 |---|---|---|---|---|
 | `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `error`) | Event ingestion requests by outcome |
+| `relaygrid_schema_validation_total` | Counter | events | `mode` (`enforced`, `audit_only`), `outcome` (`accepted`, `rejected`, `would_reject`) | Events checked against the schema binding of their event type |
+| `relaygrid_schema_deprecated_uses_total` | Counter | events | — | Events accepted with a deprecated schema version |
 | `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `not_found`) | Event replay requests by outcome |
 | `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
 | `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |

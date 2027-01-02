@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import http.server
 from pathlib import Path
 import threading
+import time
 from threading import Barrier, Event as Signal
 from types import SimpleNamespace
 from uuid import uuid4
@@ -766,6 +767,104 @@ def test_concurrent_schema_versions_and_activations(postgres):
     assert [item.status for item in listed.items].count("superseded") == 15
 
 
+def schema_routes():
+    return {
+        route.name: route.endpoint
+        for route in schema_api.create_schema_router(receiver.require_api_key).routes
+    }
+
+
+def waiting_for_advisory_lock(engine):
+    with engine.connect() as connection:
+        return connection.scalar(
+            text(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+            )
+        )
+
+
+def test_binding_waits_for_a_running_activation(postgres):
+    """An enforced binding is refused or saved depending on who is first, never in between."""
+    routes = schema_routes()
+    with postgres() as db:
+        body = schema_api.SchemaCreate(schema_id="order", document={"type": "object"})
+        routes["create_version"](body, db)
+    binding = schema_api.BindingUpdate(schema_id="order", enforcement_mode="enforced")
+
+    def bind():
+        with postgres() as db:
+            return routes["put_binding"]("order.created", binding, db).schema_id
+
+    with postgres() as activation, ThreadPoolExecutor(max_workers=1) as pool:
+        schema_api._lock(activation, "order")
+        pending = pool.submit(bind)
+        deadline = time.monotonic() + 5
+        while not waiting_for_advisory_lock(postgres.kw["bind"]):
+            assert time.monotonic() < deadline, "the binding did not wait"
+            assert not pending.done()
+            time.sleep(0.01)
+        activation.add(EventSchemaActivation(schema_id="order", version=1, sequence=1))
+        activation.commit()
+        assert pending.result(timeout=5) == "order"
+
+
+def test_concurrent_bindings_and_activations(postgres):
+    routes = schema_routes()
+    for schema_id in ("a", "b"):
+        for title in ("1", "2"):
+            with postgres() as db:
+                body = schema_api.SchemaCreate(schema_id=schema_id, document={"title": title})
+                routes["create_version"](body, db)
+        with postgres() as db:
+            routes["activate_version"](schema_id, 1, db)
+
+    def work(n):
+        schema_id = "ab"[n % 2]
+        with postgres() as db:
+            if n % 3 == 0:
+                routes["activate_version"](schema_id, n % 2 + 1, db)
+            else:
+                body = schema_api.BindingUpdate(
+                    schema_id=schema_id, enforcement_mode="enforced"
+                )
+                routes["put_binding"]("order.created", body, db)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(work, range(48)))
+
+    with postgres() as db:
+        page = routes["list_bindings"](50, 0, db)
+    assert page.total == 1
+    assert page.items[0].schema_id in ("a", "b")
+
+
+def test_deprecating_leaves_the_version_row_alone(postgres):
+    routes = schema_routes()
+    with postgres() as db:
+        body = schema_api.SchemaCreate(schema_id="order", document={"type": "object"})
+        routes["create_version"](body, db)
+    statements = []
+    engine = postgres.kw["bind"]
+
+    def record(conn, cursor, statement, *args):
+        statements.append(" ".join(statement.split()))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        with postgres() as db:
+            routes["deprecate_version"]("order", 1, None, db)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert any(s.startswith("INSERT INTO event_schema_deprecations") for s in statements)
+    assert not [
+        s
+        for s in statements
+        if s.startswith(("UPDATE event_schema_versions", "DELETE FROM event_schema_versions"))
+    ]
+
+
 def test_schema_versions_cannot_be_changed_or_deleted(postgres):
     with postgres() as db:
         db.add(EventSchemaVersion(schema_id="order", version=1, document={"type": "object"}))
@@ -803,7 +902,10 @@ def test_migration_adds_the_registry_to_a_database_with_events(
     with engine.begin() as connection:
         connection.execute(insert)
 
-    assert migrate() == ["0007_event_schema_registry.sql"]
+    assert migrate() == [
+        "0007_event_schema_registry.sql",
+        "0010_event_schema_bindings.sql",
+    ]
 
     with engine.connect() as connection:
         row = connection.execute(
