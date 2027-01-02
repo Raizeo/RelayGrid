@@ -30,6 +30,7 @@ from app.delivery.network_policy import (
     SSRFProtectedTransport,
     build_delivery_ssl_context,
 )
+from app.delivery.signing import signature_v2_headers
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
@@ -476,6 +477,7 @@ def send_and_record(
     headers = {"Content-Type": "application/json", "Idempotency-Key": str(event_id)}
     if DELIVERY_SIGNING_SECRET:
         headers[SIGNATURE_HEADER] = sign_body(body, DELIVERY_SIGNING_SECRET)
+        headers.update(signature_v2_headers(body, DELIVERY_SIGNING_SECRET))
 
     try:
         with client.stream("POST", DELIVERY_URL, content=body, headers=headers) as response:

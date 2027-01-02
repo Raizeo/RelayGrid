@@ -20,6 +20,7 @@ The project is currently under active development.
 - Optional `Idempotency-Key` on `POST /v1/events/{event_id}/replay`.
 - `event_duplicate` and `event_idempotency_conflict` logs, and ingestion outcome metrics that exist from startup.
 - Optional HMAC-SHA256 signing of outbound deliveries (`DELIVERY_SIGNING_SECRET`).
+- Timestamped V2 signatures next to V1, so receivers can refuse old requests that are sent again.
 - Operator commands (`python -m app.ops`) to look at the queue and release expired leases without the API.
 
 ### Fixed
