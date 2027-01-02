@@ -43,6 +43,8 @@ class ApiSettings:
     metrics_access: Literal["public", "api_key", "disabled"] = "public"
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
+    # repr=False keeps the cursor signing secret out of logged or printed settings.
+    cursor_signing_secret: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -277,11 +279,18 @@ def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
     metrics_access = parse_metrics_access(env.get("METRICS_ACCESS"))
     if metrics_access == "api_key" and not (api_key and api_key.strip()):
         raise SettingsError("METRICS_ACCESS=api_key requires RELAYGRID_API_KEY to be configured")
+    raw_cursor_secret = env.get("CURSOR_SIGNING_SECRET")
+    cursor_secret = (
+        raw_cursor_secret
+        if raw_cursor_secret is not None and raw_cursor_secret.strip()
+        else None
+    )
     return ApiSettings(
         api_key=api_key,
         metrics_access=metrics_access,
         cors_origins=_parse_cors_origins(env),
         max_event_payload_bytes=_parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024),
+        cursor_signing_secret=cursor_secret,
     )
 
 

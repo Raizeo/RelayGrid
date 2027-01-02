@@ -22,6 +22,7 @@ def test_defaults_with_database_url():
     assert settings.api.api_key is None
     assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
     assert settings.api.max_event_payload_bytes == 1_048_576
+    assert settings.api.cursor_signing_secret is None
 
     assert settings.worker.delivery_url == "http://127.0.0.1:8001/webhooks/test"
     assert settings.worker.allow_insecure_http_destinations is False
@@ -440,3 +441,13 @@ def test_tls_settings_reject_unpaired_values_without_leaking_password(
     for name in expected_names:
         assert name in message
     assert "must-not-leak-password" not in message
+
+
+def test_cursor_signing_secret_is_optional_and_hidden_from_repr():
+    base = {"DATABASE_URL": "sqlite://"}
+    assert load_settings(base).api.cursor_signing_secret is None
+    assert load_settings({**base, "CURSOR_SIGNING_SECRET": "  "}).api.cursor_signing_secret is None
+    settings = load_settings({**base, "CURSOR_SIGNING_SECRET": "cursor-hidden-value"})
+    assert settings.api.cursor_signing_secret == "cursor-hidden-value"
+    assert "cursor-hidden-value" not in repr(settings)
+    assert "cursor-hidden-value" not in repr(settings.api)
