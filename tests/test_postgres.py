@@ -943,3 +943,54 @@ def test_duplicate_delivery_crash_window_against_real_destination(postgres, monk
         server.server_close()
         server_thread.join(timeout=5)
         assert not server_thread.is_alive()
+
+
+def test_concurrent_workers_claim_only_head_of_ordering_group(postgres, monkeypatch):
+    """Multi-worker race with equal timestamps must never double-claim an ordering group."""
+    monkeypatch.setattr(worker, "SessionLocal", postgres)
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 2)
+
+    same_ts = datetime.now(timezone.utc)
+    with postgres() as db, db.begin():
+        e1 = Event(
+            event_type="acct.update",
+            payload={"step": 1},
+            status="pending",
+            created_at=same_ts,
+            destination_key="https://hooks.example.com",
+            ordering_key="acct-race",
+            ordering_seq=1,
+        )
+        e2 = Event(
+            event_type="acct.delete",
+            payload={"step": 2},
+            status="pending",
+            created_at=same_ts,
+            destination_key="https://hooks.example.com",
+            ordering_key="acct-race",
+            ordering_seq=2,
+        )
+        e_other = Event(
+            event_type="acct.other",
+            payload={"step": 1},
+            status="pending",
+            created_at=same_ts,
+            destination_key="https://hooks.example.com",
+            ordering_key="acct-other",
+            ordering_seq=1,
+        )
+        db.add_all([e1, e2, e_other])
+        db.flush()
+        id1, id2, id_other = e1.id, e2.id, e_other.id
+
+    barrier = Barrier(4)
+
+    def run_claim(_):
+        barrier.wait(10)
+        return worker.claim_events(now=same_ts, batch_size=10)
+
+    with ThreadPoolExecutor(4) as pool:
+        claimed_ids = [eid for batch in pool.map(run_claim, range(4)) for eid, _ in batch]
+
+    assert sorted(claimed_ids) == sorted([id1, id_other])
+    assert id2 not in claimed_ids

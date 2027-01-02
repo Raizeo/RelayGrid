@@ -18,11 +18,13 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import case, delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, exists, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import aliased
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
+from app.delivery.ordering import BLOCKING_NON_TERMINAL_STATUSES, ordering_group_lock_key
 from app.delivery.network_policy import (
     NetworkPolicy,
     NetworkPolicyError,
@@ -239,10 +241,73 @@ def parse_retry_after(header_value: str | None, now: datetime) -> datetime | Non
     return min(target, max_at)
 
 
+def _blocking_predecessor_exists(event_model=Event):
+    """SQL predicate true when an earlier blocking row exists in the same ordering group."""
+    prev = aliased(event_model)
+    earlier = or_(
+        and_(
+            prev.ordering_seq.is_not(None),
+            event_model.ordering_seq.is_not(None),
+            prev.ordering_seq < event_model.ordering_seq,
+        ),
+        and_(
+            or_(prev.ordering_seq.is_(None), event_model.ordering_seq.is_(None)),
+            or_(
+                prev.created_at < event_model.created_at,
+                and_(prev.created_at == event_model.created_at, prev.id < event_model.id),
+            ),
+        ),
+    )
+    blocking = or_(
+        prev.status.in_(BLOCKING_NON_TERMINAL_STATUSES),
+        and_(prev.status == "failed", prev.ordering_released_at.is_(None)),
+    )
+    return exists(
+        select(1).where(
+            prev.id != event_model.id,
+            prev.destination_key == event_model.destination_key,
+            prev.ordering_key == event_model.ordering_key,
+            earlier,
+            blocking,
+        )
+    )
+
+
+def _try_lock_ordering_group(db, destination_key: str, ordering_key: str) -> bool:
+    """Acquire a non-blocking xact advisory lock per ordering group on PostgreSQL."""
+    if db.get_bind().dialect.name != "postgresql":
+        return True
+    lock_key = ordering_group_lock_key(destination_key, ordering_key)
+    return bool(
+        db.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": lock_key},
+        )
+    )
+
+
+def _has_active_or_blocking_predecessor(db, event: Event) -> bool:
+    """Re-verify under lock that no earlier blocker or sibling in-flight row exists."""
+    if event.ordering_key is None:
+        return False
+    if db.scalar(select(Event.id).where(Event.id == event.id, _blocking_predecessor_exists(Event))) is not None:
+        return True
+    sibling_active = db.scalar(
+        select(Event.id).where(
+            Event.id != event.id,
+            Event.destination_key == event.destination_key,
+            Event.ordering_key == event.ordering_key,
+            Event.status == "processing",
+        )
+    )
+    return sibling_active is not None
+
+
 def claim_events(now: datetime | None = None, batch_size: int | None = None) -> list[tuple[UUID, UUID]]:
     """Claim due or lease-expired events and persist an in-flight attempt."""
     claimed: list[tuple[UUID, UUID]] = []
     traces: list[tuple[str | None, dict[str, str | int]]] = []
+    claimed_groups: set[tuple[str, str]] = set()
     interrupted_count = 0
     exhausted_count = 0
     fresh_claimed = 0
@@ -252,6 +317,10 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     with suppress_instrumentation(), SessionLocal() as db, db.begin():
         effective_now = aware_utc(now) if now is not None else _db_now(db)
         lease_cutoff = effective_now - timedelta(seconds=PROCESSING_LEASE)
+        order_eligible = or_(
+            Event.ordering_key.is_(None),
+            ~_blocking_predecessor_exists(Event),
+        )
         candidates = db.scalars(
             select(Event)
             .where(
@@ -259,14 +328,25 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                     (Event.status.in_(("pending", "retry_scheduled")))
                     & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= effective_now),
                     (Event.status == "processing") & (Event.processing_started_at <= lease_cutoff),
-                )
+                ),
+                order_eligible,
             )
-            .order_by(Event.created_at, Event.id)
+            .order_by(Event.created_at, func.coalesce(Event.ordering_seq, 0), Event.id)
             .limit(batch_size or BATCH_SIZE)
             .with_for_update(skip_locked=True)
         ).all()
 
         for event in candidates:
+            if event.ordering_key is not None:
+                group = (event.destination_key, event.ordering_key)
+                if group in claimed_groups:
+                    continue
+                if not _try_lock_ordering_group(db, *group):
+                    continue
+                if _has_active_or_blocking_predecessor(db, event):
+                    continue
+                claimed_groups.add(group)
+
             is_reclaimed = event.status == "processing"
             if is_reclaimed:
                 stale_attempts = db.scalars(
