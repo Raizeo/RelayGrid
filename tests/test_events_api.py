@@ -538,3 +538,83 @@ def test_replay_retry_works_after_the_source_event_was_deleted(client, database)
     retried = replay(client, event_id, "retry")
     assert (retried.status_code, retried.json()["id"]) == (200, replay_id)
     assert replay(client, event_id, "new").status_code == 404
+
+
+def _nested_payload(depth: int) -> dict:
+    payload: dict = {"leaf": 1}
+    for _ in range(depth - 1):
+        payload = {"a": payload}
+    return payload
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        "order\x00created",
+        "order\ncreated",
+        "order\rcreated",
+        "order\tcreated",
+        "order\x7fcreated",
+        "order.created\n",
+    ],
+)
+def test_ingest_rejects_control_characters_in_event_type(client, event_type):
+    response = client.post("/v1/events", json={"event_type": event_type, "payload": {"ok": True}})
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["code"] == "validation_error"
+    assert event_type not in response.text
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"note": "bad\x00value"},
+        {"nested": {"deep": {"note": "bad\x00value"}}},
+        {"items": ["ok", "bad\x00item"]},
+        {"bad\x00key": "value"},
+    ],
+)
+def test_ingest_rejects_nul_bytes_in_payload(client, payload):
+    response = client.post("/v1/events", json={"event_type": "order.created", "payload": payload})
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["code"] == "validation_error"
+    assert "\\u0000" not in response.text
+    assert "\x00" not in response.text
+
+
+def test_ingest_enforces_event_payload_nesting_depth_boundary(client):
+    limit = receiver.MAX_EVENT_PAYLOAD_DEPTH
+    ok_response = client.post(
+        "/v1/events", json={"event_type": "order.depth", "payload": _nested_payload(limit)}
+    )
+    assert ok_response.status_code == 202
+
+    too_deep_response = client.post(
+        "/v1/events", json={"event_type": "order.depth", "payload": _nested_payload(limit + 1)}
+    )
+    assert too_deep_response.status_code == 422
+    assert too_deep_response.json()["error"]["code"] == "validation_error"
+
+
+def test_ingest_rejects_extreme_nesting_without_recursion_error(client):
+    raw_body = '{"event_type":"order.extreme","payload":' + ('{"a":' * 2000) + "1" + ("}" * 2000) + "}"
+    response = client.post(
+        "/v1/events",
+        content=raw_body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+def test_ingest_allows_multiline_and_unicode_in_payload_strings(client):
+    payload = {"message": "line 1\nline 2\r\n\tindented ✅ café"}
+    response = client.post("/v1/events", json={"event_type": "orders/v1:created", "payload": payload})
+
+    assert response.status_code == 202
+    assert response.json()["payload"] == payload

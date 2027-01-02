@@ -75,6 +75,7 @@ handler.setFormatter(JsonFormatter())
 logging.basicConfig(level=_settings.log_level, handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
 MAX_EVENT_PAYLOAD_BYTES = _settings.api.max_event_payload_bytes
+MAX_EVENT_PAYLOAD_DEPTH = _settings.api.max_event_payload_depth
 
 IDEMPOTENCY_KEY_PATTERN = r"[A-Za-z0-9._:-]{1,255}"
 
@@ -246,6 +247,29 @@ register_error_handlers(app)
 install_error_openapi_schema(app)
 
 
+def _check_event_payload_limits(payload: Any, max_depth: int) -> None:
+    """Iteratively reject NUL bytes and excessive nesting before recursive JSON handling."""
+    stack = [(payload, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, str) and "\x00" in value:
+            raise PydanticCustomError(
+                "payload_nul_byte",
+                "Event payload must not contain NUL characters",
+            )
+        if not isinstance(value, (dict, list)):
+            continue
+        if depth > max_depth:
+            raise PydanticCustomError(
+                "payload_too_deep",
+                f"Event payload exceeds maximum nesting depth of {max_depth}",
+            )
+        if isinstance(value, dict):
+            stack.extend((key, depth) for key in value)
+            value = value.values()
+        stack.extend((item, depth + 1) for item in value)
+
+
 class EventCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -253,6 +277,16 @@ class EventCreate(BaseModel):
     payload: dict[str, Any]
     schema_id: str | None = Field(default=None, pattern=SCHEMA_ID_PATTERN)
     schema_version: int | None = Field(default=None, ge=1, le=MAX_VERSION)
+
+    @field_validator("event_type", mode="before")
+    @classmethod
+    def reject_control_chars_in_event_type(cls, value: Any) -> Any:
+        if isinstance(value, str) and any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise PydanticCustomError(
+                "invalid_event_type",
+                "event_type must not contain control characters",
+            )
+        return value
 
     @model_validator(mode="after")
     def version_needs_schema(self):
@@ -265,6 +299,7 @@ class EventCreate(BaseModel):
     @field_validator("payload")
     @classmethod
     def enforce_payload_size(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        _check_event_payload_limits(payload, MAX_EVENT_PAYLOAD_DEPTH)
         try:
             encoded = json.dumps(
                 payload,

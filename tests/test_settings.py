@@ -22,6 +22,7 @@ def test_defaults_with_database_url():
     assert settings.api.api_key is None
     assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
     assert settings.api.max_event_payload_bytes == 1_048_576
+    assert settings.api.max_event_payload_depth == 32
 
     assert settings.worker.delivery_url == "http://127.0.0.1:8001/webhooks/test"
     assert settings.worker.allow_insecure_http_destinations is False
@@ -96,6 +97,7 @@ def test_env_example_preserves_valid_defaults():
     assert settings.api.api_key is None
     assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
     assert settings.api.max_event_payload_bytes == 1_048_576
+    assert settings.api.max_event_payload_depth == 32
     assert settings.worker.batch_size == 10
     assert settings.worker.concurrency == 4
     assert settings.worker.max_delivery_attempts == 5
@@ -440,3 +442,15 @@ def test_tls_settings_reject_unpaired_values_without_leaking_password(
     for name in expected_names:
         assert name in message
     assert "must-not-leak-password" not in message
+
+
+def test_max_event_payload_depth_accepts_valid_override():
+    settings = load_settings(env=_base_env(MAX_EVENT_PAYLOAD_DEPTH="64"))
+    assert settings.api.max_event_payload_depth == 64
+
+
+@pytest.mark.parametrize("raw_value", ["0", "-1", "257", "abc", ""])
+def test_max_event_payload_depth_rejects_invalid_values(raw_value):
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(MAX_EVENT_PAYLOAD_DEPTH=raw_value))
+    assert "MAX_EVENT_PAYLOAD_DEPTH" in str(exc_info.value)
