@@ -10,6 +10,7 @@ from starlette.requests import Request
 from app.receiver import main as receiver
 from app.db.models import Event
 from app.worker import main as worker
+from datetime import datetime, timezone
 
 
 @pytest.mark.parametrize("request_id", ["a", "Z9._:-" + "a" * 58])
@@ -535,3 +536,121 @@ def test_replay_retry_works_after_the_source_event_was_deleted(client, database)
     retried = replay(client, event_id, "retry")
     assert (retried.status_code, retried.json()["id"]) == (200, replay_id)
     assert replay(client, event_id, "new").status_code == 404
+def test_queue_admission_control_disabled_by_default(client, monkeypatch):
+    receiver._queue_depth_cache.reset()
+    monkeypatch.setattr(receiver, "MAX_ACTIVE_QUEUE_DEPTH", 0)
+    monkeypatch.setattr(receiver, "QUEUE_DEPTH_CACHE_SECONDS", 2.0)
+
+    for i in range(3):
+        response = client.post(
+            "/v1/events",
+            headers={"X-Request-ID": f"disabled-{i}"},
+            json={"event_type": "queue.test", "payload": {"i": i}},
+        )
+        assert response.status_code == 202
+        assert response.headers["X-Request-ID"] == f"disabled-{i}"
+
+
+def test_queue_admission_control_sheds_new_events_but_allows_idempotent_retries(
+    client, database, monkeypatch
+):
+    receiver._queue_depth_cache.reset()
+    monkeypatch.setattr(receiver, "MAX_ACTIVE_QUEUE_DEPTH", 2)
+    monkeypatch.setattr(receiver, "QUEUE_DEPTH_CACHE_SECONDS", 60.0)
+
+    # First two accepted events fill the queue to threshold.
+    first = client.post(
+        "/v1/events",
+        headers={"X-Request-ID": "admit-1", "Idempotency-Key": "idem-1"},
+        json={"event_type": "queue.test", "payload": {"i": 1}},
+    )
+    second = client.post(
+        "/v1/events",
+        headers={"X-Request-ID": "admit-2"},
+        json={"event_type": "queue.test", "payload": {"i": 2}},
+    )
+    assert first.status_code == 202
+    assert second.status_code == 202
+    receiver._queue_depth_cache.reset()
+    # Third new event must be shed with 503, Retry-After, and preserved X-Request-ID.
+    shed = client.post(
+        "/v1/events",
+        headers={"X-Request-ID": "shed-1", "Idempotency-Key": "idem-new"},
+        json={"event_type": "queue.test", "payload": {"i": 3}},
+    )
+    assert shed.status_code == 503
+    assert int(shed.headers["Retry-After"]) >= 1
+    assert shed.headers["X-Request-ID"] == "shed-1"
+
+    # Idempotent retry of already-accepted event still passes through with 200.
+    retry = client.post(
+        "/v1/events",
+        headers={"X-Request-ID": "retry-1", "Idempotency-Key": "idem-1"},
+        json={"event_type": "queue.test", "payload": {"i": 1}},
+    )
+    assert retry.status_code == 200
+    assert retry.headers["X-Request-ID"] == "retry-1"
+    assert retry.json()["id"] == first.json()["id"]
+
+    # Shed request must not persist a row or consume its idempotency key.
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 2
+        assert (
+            db.scalar(select(Event).where(Event.idempotency_key == "idem-new"))
+            is None
+        )
+
+
+def test_queue_admission_control_excludes_terminal_statuses(client, database, monkeypatch):
+    receiver._queue_depth_cache.reset()
+    monkeypatch.setattr(receiver, "MAX_ACTIVE_QUEUE_DEPTH", 1)
+    monkeypatch.setattr(receiver, "QUEUE_DEPTH_CACHE_SECONDS", 0.0)
+
+    with database() as db:
+        db.add_all(
+            [
+                Event(event_type="done", payload={}, status="delivered", delivered_at=datetime.now(timezone.utc),),
+                Event(event_type="dead", payload={}, status="failed"),
+            ]
+        )
+        db.commit()
+
+    response = client.post(
+        "/v1/events",
+        headers={"X-Request-ID": "active-only"},
+        json={"event_type": "queue.test", "payload": {"ok": True}},
+    )
+    assert response.status_code == 202
+
+
+def test_queue_admission_control_cache_expiry_and_recovery(client, database, monkeypatch):
+    receiver._queue_depth_cache.reset()
+    fake_now = [100.0]
+    monkeypatch.setattr(receiver.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(receiver, "MAX_ACTIVE_QUEUE_DEPTH", 1)
+    monkeypatch.setattr(receiver, "QUEUE_DEPTH_CACHE_SECONDS", 5.0)
+
+    # Seed one active event so the cache records depth=1.
+    with database() as db:
+        event = Event(event_type="busy", payload={}, status="pending")
+        db.add(event)
+        db.commit()
+        event_id = event.id
+
+    shed = client.post("/v1/events", json={"event_type": "new", "payload": {}})
+    assert shed.status_code == 503
+
+    # Drain the event in DB, but before cache TTL expires it should still shed.
+    with database() as db:
+        row = db.get(Event, event_id)
+        row.status = "delivered"
+        row.delivered_at = datetime.now(timezone.utc)
+        db.commit()
+
+    still_shed = client.post("/v1/events", json={"event_type": "new", "payload": {}})
+    assert still_shed.status_code == 503
+
+    # Advance past cache TTL -> depth refreshes to 0 and ingestion recovers.
+    fake_now[0] += 6.0
+    recovered = client.post("/v1/events", json={"event_type": "new", "payload": {}})
+    assert recovered.status_code == 202
