@@ -4,6 +4,8 @@ import type {
   ApiErrorDetail,
   ApiEvent,
   AttemptStatus,
+  AuditAction,
+  AuditLogPageResponse,
   ConsoleAttemptPageResponse,
   EventCreateInput,
   EventPageResponse,
@@ -389,5 +391,28 @@ export async function getAnalyticsSummary(
     `/v1/analytics/summary?range=${encodeURIComponent(range)}`,
     { signal },
   );
+  return data;
+}
+
+export async function listAuditLogs(
+  options: {
+    limit?: number;
+    offset?: number;
+    action?: AuditAction;
+    resourceId?: string;
+    occurredAfter?: string;
+    occurredBefore?: string;
+  } = {},
+  signal?: AbortSignal,
+): Promise<AuditLogPageResponse> {
+  const params = new URLSearchParams();
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  if (options.offset !== undefined) params.set("offset", String(options.offset));
+  if (options.action) params.set("action", options.action);
+  if (options.resourceId?.trim()) params.set("resource_id", options.resourceId.trim());
+  if (options.occurredAfter) params.set("occurred_after", options.occurredAfter);
+  if (options.occurredBefore) params.set("occurred_before", options.occurredBefore);
+  const query = params.size ? `?${params.toString()}` : "";
+  const { data } = await request<AuditLogPageResponse>(`/v1/audit-logs${query}`, { signal });
   return data;
 }

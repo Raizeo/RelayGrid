@@ -15,6 +15,7 @@ import {
   Plus,
   Radio,
   Search,
+  ScrollText,
   Settings2,
   Sun,
   Webhook,
@@ -38,7 +39,10 @@ const NAV_GROUPS = [
   },
   {
     label: "SYSTEM",
-    items: [{ href: "/settings", label: "Settings", icon: Settings2 }],
+    items: [
+      { href: "/audit-logs", label: "Audit Logs", icon: ScrollText },
+      { href: "/settings", label: "Settings", icon: Settings2 },
+    ],
   },
 ];
 
@@ -48,6 +52,7 @@ const PAGE_LABELS: Record<string, string> = {
   "/deliveries": "Deliveries",
   "/destinations": "Destinations",
   "/analytics": "Analytics",
+  "/audit-logs": "Audit Logs",
   "/settings": "Settings",
 };
 
