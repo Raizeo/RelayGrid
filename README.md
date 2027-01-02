@@ -291,7 +291,9 @@ Events sent without `schema_id` are not validated.
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `POST` | `/v1/schemas` | Add the next version of a schema: `{"schema_id": "...", "document": {...}}` |
-| `GET` | `/v1/schemas?schema_id=...&limit=50&offset=0` | List versions with their status |
+| `GET` | `/v1/schemas?schema_id=...&status=...&limit=50&offset=0` | List versions filtered by optional `schema_id` and `status` (`draft`, `active`, `superseded`) |
+| `GET` | `/v1/schemas/{schema_id}` | Fetch the currently active version of a schema |
+| `GET` | `/v1/schemas/{schema_id}/versions/{version}` | Fetch a specific immutable version (`draft`, `active`, or `superseded`) |
 | `POST` | `/v1/schemas/{schema_id}/versions/{version}/activate` | Make a version the active one |
 
 These endpoints use the same `X-API-Key` check as the other `/v1` endpoints, so
